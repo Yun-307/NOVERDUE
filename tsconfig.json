@@ -1,8 +1,10 @@
 {
-  "extends": "expo/tsconfig.base",
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "strict": false,
+    "strict": true,
+    "esModuleInterop": true,
+    "moduleResolution": "bundler",
     "jsx": "react-native",
-    "moduleResolution": "bundler"
+    "skipLibCheck": true
   }
 }
