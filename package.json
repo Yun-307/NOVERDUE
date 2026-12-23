@@ -1,34 +1,20 @@
 {
-  "name": "my-beauty-react-native",
+  "name": "my-beauty-notification-backend",
   "version": "1.0.0",
   "private": true,
-  "main": "node_modules/expo/AppEntry.js",
+  "engines": {
+    "node": ">=22.24.0 <23 || >=24.0.0 <25 || >=26.0.0 <27"
+  },
   "scripts": {
-    "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
-    "web": "expo start --web"
+    "start": "node server.js"
   },
   "dependencies": {
-    "@expo/vector-icons": "^15.0.2",
-    "@react-native-async-storage/async-storage": "2.2.0",
-    "expo": "~58.1.5",
-    "expo-auth-session": "~58.0.21",
-    "expo-crypto": "~58.0.9",
-    "expo-font": "~58.0.12",
-    "expo-image-picker": "~58.0.10",
-    "expo-linear-gradient": "~58.0.4",
-    "expo-splash-screen": "~58.0.16",
-    "expo-status-bar": "~58.0.5",
-    "expo-web-browser": "~58.1.0",
-    "firebase": "^13.5.1",
-    "react": "19.3.0",
-    "react-native": "0.88.2",
-    "react-native-safe-area-context": "~5.11.1",
-    "react-native-svg": "15.16.0"
-  },
-  "devDependencies": {
-    "@types/react": "~19.3.0",
-    "typescript": "~6.0.3"
+    "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
+    "express": "^4.22.3",
+    "node-cron": "4.6.0",
+    "mongodb": "8.0.0",
+    "cloudinary": "^2.12.0",
+    "multer": "2.5.0"
   }
 }
