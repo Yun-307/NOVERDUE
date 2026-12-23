@@ -1,3 +1,4 @@
+package.json、server.js要移到backend
 # NOVERDUE / MY BEAUTY — React Native (Expo) 智慧化妝品管理 App
 
 本專案是基於 React Native 與 Expo 開發的跨平台行動應用程式（支援 Android 與 iOS），將原本的網頁版化妝品管理介面（`pages/merge`）重構為原生 App 元件，並整合了 **Firebase 智慧收納盒硬體感應同步**、**Google 試算表匿名實測社群牆** 與 **每日美妝抽籤／電子雞互動**。
