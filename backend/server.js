@@ -252,6 +252,15 @@ app.post('/api/test-notify', async (req, res) => {
   }
 });
 
+// 健康檢查 API，供 UptimeRobot 監控使用
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    service: 'NOVERDUE API',
+    timestamp: new Date().toISOString()
+  });
+});
+
 connectDB().then(() => {
   app.listen(PORT, () => {
     console.log(`NOVERDUE V2.1 後端服務已啟動於 http://localhost:${PORT}`);
