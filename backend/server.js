@@ -4,7 +4,6 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const nodemailer = require('nodemailer');
 const cron = require('node-cron');
 const { MongoClient } = require('mongodb');
 const multer = require('multer');
@@ -15,7 +14,6 @@ const PORT = process.env.PORT || 3000;
 
 app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PUT', 'DELETE'], allowedHeaders: ['Content-Type'] }));
 app.use(express.json({ limit: '15mb' }));
-app.use(express.static(__dirname));
 
 // 連接 MongoDB Atlas 雲端資料庫（對齊原本的 noverdue / user_products 集合）
 const MONGODB_URI = process.env.MONGODB_URI;
@@ -36,15 +34,6 @@ async function connectDB() {
     console.error('[錯誤] 連線 MongoDB 失敗:', err);
   }
 }
-
-// Gmail SMTP 寄信器設定（相容兩組環境變數名稱）
-const mailUser = process.env.SENDER_EMAIL || process.env.GMAIL_USER;
-const mailPass = process.env.SENDER_PASSWORD || process.env.GMAIL_APP_PASS;
-
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: { user: mailUser, pass: mailPass }
-});
 
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>'"]/g, char => ({
