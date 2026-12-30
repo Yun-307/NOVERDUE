@@ -317,26 +317,27 @@ export default function App() {
 
   useEffect(() => {
     if (googleRes?.type === 'success') {
-      const accessToken = googleRes.authentication?.accessToken;
-      if (accessToken) fetchGoogleUserInfo(accessToken);
+      const idToken = googleRes.authentication?.idToken;
+      if (idToken) fetchGoogleUserInfo(idToken);
     }
   }, [googleRes]);
 
   const fetchGoogleUserInfo = async (token: string) => {
     try {
-      const res = await fetch('https://www.googleapis.com/userinfo/v2/me', {
+      const res = await fetch('https://noverdue-render-api.onrender.com/api/auth/google', {
+        method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
-      const user = await res.json();
-      if (user.email) {
+      const data = await res.json();
+      if (data.success) {
         setProducts([]);
         setAuth(a => ({
           ...a,
           logged: true,
-          email: user.email,
-          name: user.name || user.email.split('@')[0],
+          email: data.user.email,
+          name: data.user.name || data.user.email.split('@')[0],
         }));
-        loadFromBackend(user.email);
+        loadFromBackend(data.user.email);
       }
     } catch {
       Alert.alert('登入失敗', '無法取得 Google 帳號資料，請稍後再試');
