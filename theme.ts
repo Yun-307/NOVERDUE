@@ -7,6 +7,7 @@ export interface Product {
   brand: string;
   name: string;
   category: string;
+  price?: number | null;
   tone?: '暖色調' | '冷色調';
   zone: string;
   expiry: string;
@@ -28,6 +29,7 @@ export interface CommunityPost {
   brand: string;
   name: string;
   category: string;
+  price?: number | null;
   rating: number;
   tags: string[];
   text: string;

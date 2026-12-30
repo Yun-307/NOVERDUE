@@ -24,6 +24,9 @@ import {
   ThemeMode,
 } from '../theme';
 import { SheetModal } from '../components/HeiseiUI';
+import { CommunityFilterSheet } from '../components/CommunityFilterSheet';
+import { emptyCommunityFilters, filterCommunityPosts, hasCommunityFilters, normalizePersona } from '../src/communityFilters';
+import { formatPrice, normalizePrice } from '../src/pricing';
 
 type AppProduct = Product & { useCount?: number };
 
@@ -31,7 +34,7 @@ const SCREEN_WIDTH = Dimensions.get('window').width;
 const GRID_GAP = 2;
 const GRID_SIZE = (SCREEN_WIDTH - GRID_GAP * 2) / 3;
 
-const stripPersonaSuffix = (p?: string) => (p || '混肌').replace(/代表/g, '');
+const stripPersonaSuffix = normalizePersona;
 
 const blankReview = (productId = '') => ({
   productId,
@@ -94,8 +97,7 @@ export const RecordsScreen: React.FC<Props> = ({
   const [commSearch, setCommSearch] = useState('');
   const [commSearchFocused, setCommSearchFocused] = useState(false);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [commCat, setCommCat] = useState('全部');
-  const [commPersona, setCommPersona] = useState('全部');
+  const [filters, setFilters] = useState(emptyCommunityFilters);
   const [showFilterModal, setShowFilterModal] = useState(false);
   const [commSubmitting, setCommSubmitting] = useState(false);
   const [showCommModal, setShowCommModal] = useState(false);
@@ -125,12 +127,7 @@ export const RecordsScreen: React.FC<Props> = ({
     }, 150);
   };
 
-  const personaFilterOptions = useMemo(() => {
-    const cleaned = PERSONA_OPTIONS.map((p) => stripPersonaSuffix(p));
-    return ['全部', ...Array.from(new Set(cleaned))];
-  }, []);
-
-  const hasActiveFilter = commCat !== '全部' || commPersona !== '全部';
+  const hasActiveFilter = hasCommunityFilters(filters);
 
   const postSheet = (body: object) =>
     fetch(COMMUNITY_API_URL, {
@@ -163,18 +160,10 @@ export const RecordsScreen: React.FC<Props> = ({
     [products, myReviewQuery]
   );
 
-  const visiblePosts = posts.filter((p) => {
-    const q = commSearch.trim().toLowerCase();
-    const cleanedPersona = stripPersonaSuffix(p.persona);
-    return (
-      (commCat === '全部' || p.category === commCat) &&
-      (commPersona === '全部' || cleanedPersona === commPersona) &&
-      (!q ||
-        `${p.brand} ${p.name} ${p.category} ${p.anonName} ${cleanedPersona} ${p.tags.join(' ')} ${p.text}`
-          .toLowerCase()
-          .includes(q))
-    );
-  });
+  const visiblePosts = useMemo(
+    () => filterCommunityPosts(posts, filters, commSearch),
+    [posts, filters, commSearch]
+  );
 
   const trendingKeywords = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -267,6 +256,7 @@ export const RecordsScreen: React.FC<Props> = ({
       brand: targetProd.brand,
       name: targetProd.name,
       category: targetProd.category,
+      price: normalizePrice(targetProd.price),
       rating: commForm.rating,
       tags: commForm.tags,
       text: commForm.text.trim(),
@@ -280,7 +270,7 @@ export const RecordsScreen: React.FC<Props> = ({
         setShowCommModal(false);
         showToast('已發佈至雲端社群牆');
       } else {
-        Alert.alert('發佈失敗', 'Google 試算表寫入異常，請稍後再試');
+        Alert.alert('發佈失敗', json.message || 'Google 試算表寫入異常，請稍後再試');
       }
     } catch {
       Alert.alert('網路錯誤', '無法連線至 Google 試算表，請檢查網路狀態');
@@ -494,8 +484,7 @@ export const RecordsScreen: React.FC<Props> = ({
               {hasActiveFilter && (
                 <Pressable
                   onPress={() => {
-                    setCommCat('全部');
-                    setCommPersona('全部');
+                    setFilters(emptyCommunityFilters());
                   }}
                   hitSlop={8}
                 >
@@ -589,6 +578,9 @@ export const RecordsScreen: React.FC<Props> = ({
                         {'  '}
                         {c.brand} · {c.name}
                       </Text>
+                      <Text style={{ fontSize: 13, fontWeight: '600', color: T.sub, marginTop: 4 }}>
+                        {formatPrice(c.price)}
+                      </Text>
                     </View>
                   </View>
 
@@ -612,8 +604,8 @@ export const RecordsScreen: React.FC<Props> = ({
           ) : (
             <View style={s.igEmptyWrap}>
               <Text style={[s.igEmptyTxt, { color: T.sub }]}>
-                {commPersona !== '全部'
-                  ? `目前沒有「${commPersona}」的相關貼文`
+                {filters.persona !== '全部'
+                  ? `目前沒有「${filters.persona}」的相關貼文`
                   : '還沒有符合條件的貼文\n點擊右上角「發表」分享第一篇心得'}
               </Text>
             </View>
@@ -622,62 +614,16 @@ export const RecordsScreen: React.FC<Props> = ({
       )}
 
       {/* 篩選彈窗 */}
-      <SheetModal visible={showFilterModal} onClose={() => setShowFilterModal(false)} title="篩選貼文">
-        <View style={{ marginTop: 6 }}>
-          <Text style={s.secLabel}>商品分類</Text>
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-            {['全部', ...categories].map((cat) => {
-              const active = commCat === cat;
-              return (
-                <Pressable
-                  key={cat}
-                  onPress={() => setCommCat(cat)}
-                  style={[s.filterModalChip, active && { backgroundColor: '#262626' }]}
-                >
-                  <Text style={[s.pillTxt, active && { color: '#FFFFFF', fontWeight: '600' }]}>
-                    {cat}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-
-          <Text style={s.secLabel}>使用者膚質</Text>
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-            {personaFilterOptions.map((persona) => {
-              const active = commPersona === persona;
-              return (
-                <Pressable
-                  key={persona}
-                  onPress={() => setCommPersona(persona)}
-                  style={[s.filterModalChip, active && { backgroundColor: '#262626' }]}
-                >
-                  <Text style={[s.pillTxt, active && { fontWeight: '600', color: '#FFFFFF' }]}>
-                    {persona}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-
-          <View style={{ flexDirection: 'row', gap: 10, marginTop: 22, marginBottom: 6 }}>
-            <Pressable
-              onPress={() => {
-                setCommCat('全部');
-                setCommPersona('全部');
-              }}
-              style={s.btnCancel}
-            >
-              <Text style={s.title}>重設</Text>
-            </Pressable>
-            <Pressable onPress={() => setShowFilterModal(false)} style={s.btnConfirm}>
-              <Text style={[s.title, { color: '#FFFFFF' }]}>
-                套用（{visiblePosts.length} 則）
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      </SheetModal>
+      <CommunityFilterSheet
+        visible={showFilterModal}
+        onClose={() => setShowFilterModal(false)}
+        filters={filters}
+        onApply={setFilters}
+        categories={categories}
+        posts={posts}
+        search={commSearch}
+        T={T}
+      />
 
       {/* 發表 / 編輯貼文彈窗 */}
       <SheetModal
@@ -689,7 +635,7 @@ export const RecordsScreen: React.FC<Props> = ({
         title={editingPost ? '編輯貼文' : '發表實測貼文'}
         maxHeight="88%"
       >
-        <ScrollView showsVerticalScrollIndicator={false} style={{ marginTop: 8 }}>
+        <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} style={{ marginTop: 8 }}>
           <Text style={s.secLabel}>
             1. {editingPost ? '評論的單品（固定不可更改）' : '選擇要評論的化妝櫃單品'}
           </Text>
@@ -720,6 +666,14 @@ export const RecordsScreen: React.FC<Props> = ({
               })}
             </ScrollView>
           )}
+          <View style={{ paddingVertical: 10, paddingHorizontal: 12, borderRadius: 8, backgroundColor: T.inputBg, marginTop: 4 }}>
+            <Text style={{ color: T.text, fontSize: 14, fontWeight: '600' }}>
+              購入價格：{formatPrice(editingPost ? editingPost.price : products.find(p => p.id === commForm.productId)?.price)}
+            </Text>
+            <Text style={{ color: T.sub, fontSize: 12, marginTop: 4 }}>
+              {editingPost ? '保留發表時的價格' : '自動帶入商品資料，若需修改請到商品詳情編輯。此價格將公開顯示。'}
+            </Text>
+          </View>
           <Text style={s.secLabel}>2. 設定匿名身分</Text>
           <TextInput
             value={commForm.anonName}

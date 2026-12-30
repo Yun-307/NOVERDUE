@@ -11,6 +11,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { AppTheme, CommunityPost, Product } from '../theme';
+import { formatPrice } from '../src/pricing';
 
 type FavTab = 'products' | 'posts';
 
@@ -187,6 +188,7 @@ export const FavoritesScreen = ({
                   <Text style={[s.postProduct, { color: T.text }]}>
                     {post.name}
                   </Text>
+                  <Text style={[s.postMeta, { color: T.sub }]}>{formatPrice(post.price)}</Text>
                   <Text style={[s.postBody, { color: T.text }]}>
                     {post.text}
                   </Text>

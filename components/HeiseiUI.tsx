@@ -56,7 +56,7 @@ export const OraclePaperModal = ({
 
 // 4. 共用底部抽屜彈窗（預設 maxHeight 88%，支援下滑手勢與點擊空白處關閉）
 export const SheetModal = ({
-  visible, onClose, title, children, maxHeight = '88%', bg
+  visible, onClose, title, children, maxHeight = '88%', bg, titleColor
 }: {
   visible: boolean;
   onClose: () => void;
@@ -64,6 +64,7 @@ export const SheetModal = ({
   children: React.ReactNode;
   maxHeight?: any;
   bg?: string;
+  titleColor?: string;
 }) => {
   const translateY = useRef(new Animated.Value(0)).current;
   const onCloseRef = useRef(onClose);
@@ -117,8 +118,8 @@ export const SheetModal = ({
             <View style={ui.grabber} />
             {title && (
               <View style={[ui.row, { marginTop: 6 }]}>
-                <Text style={ui.modalTitle}>{title}</Text>
-                <Pressable onPress={onClose} style={ui.closeBtn}><Text style={ui.sub}>關閉</Text></Pressable>
+                <Text style={[ui.modalTitle, titleColor ? { color: titleColor } : null]}>{title}</Text>
+                <Pressable onPress={onClose} style={ui.closeBtn}><Text style={[ui.sub, titleColor ? { color: titleColor } : null]}>關閉</Text></Pressable>
               </View>
             )}
           </View>

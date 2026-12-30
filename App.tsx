@@ -56,6 +56,7 @@ import { RecordsScreen } from './screens/RecordsScreen';
 import { ProfileScreen } from './screens/ProfileScreen';
 import { FavoritesScreen } from './screens/FavoritesScreen';
 import LoadingScreen from './components/LoadingScreen';
+import { formatPrice, normalizePrice, parsePriceInput } from './src/pricing';
 
 type AppProduct = Product & { useCount?: number };
 type ModalType = 'none' | 'productForm' | 'addCat' | 'expiry';
@@ -227,6 +228,7 @@ export default function App() {
   const [showFavorites, setShowFavorites] = useState(false);
   const [hasSeenOnboarding, setHasSeenOnboarding] = useState(false);
   const [form, setForm] = useState(blankProduct());
+  const [priceInput, setPriceInput] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [newCol, setNewCol] = useState('');
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -317,27 +319,26 @@ export default function App() {
 
   useEffect(() => {
     if (googleRes?.type === 'success') {
-      const idToken = googleRes.authentication?.idToken;
-      if (idToken) fetchGoogleUserInfo(idToken);
+      const accessToken = googleRes.authentication?.accessToken;
+      if (accessToken) fetchGoogleUserInfo(accessToken);
     }
   }, [googleRes]);
 
   const fetchGoogleUserInfo = async (token: string) => {
     try {
-      const res = await fetch('https://noverdue-render-api.onrender.com/api/auth/google', {
-        method: 'POST',
+      const res = await fetch('https://www.googleapis.com/userinfo/v2/me', {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json();
-      if (data.success) {
+      const user = await res.json();
+      if (user.email) {
         setProducts([]);
         setAuth(a => ({
           ...a,
           logged: true,
-          email: data.user.email,
-          name: data.user.name || data.user.email.split('@')[0],
+          email: user.email,
+          name: user.name || user.email.split('@')[0],
         }));
-        loadFromBackend(data.user.email);
+        loadFromBackend(user.email);
       }
     } catch {
       Alert.alert('登入失敗', '無法取得 Google 帳號資料，請稍後再試');
@@ -627,6 +628,7 @@ export default function App() {
     try {
       const json = await (await fetch(COMMUNITY_API_URL)).json();
       if (json.success && Array.isArray(json.data)) setPosts(json.data);
+      else Alert.alert('讀取社群貼文失敗', json.message || 'Google 試算表回傳格式不正確。');
     } catch {
       Alert.alert('連線提示', '暫時無法讀取雲端評論，請確認網路連線後再試');
     } finally {
@@ -679,6 +681,8 @@ export default function App() {
 
   const openProductForm = (target?: AppProduct) => {
     setEditingId(target ? target.id : null);
+    const price = normalizePrice(target?.price);
+    setPriceInput(price === null ? '' : String(price));
     setForm(
       target ? { ...target } : blankProduct(activeCat !== '全部' ? activeCat : categories[0] || '口紅')
     );
@@ -726,7 +730,9 @@ export default function App() {
   const saveProduct = async () => {
     if (!form.brand.trim() || !form.name.trim()) return Alert.alert('請填寫品牌與品名');
     if (uploadingPhoto) return;
-    let nextForm = { ...form };
+    const price = parsePriceInput(priceInput);
+    if (price === undefined) return Alert.alert('價格格式不正確', '請輸入非負的有效價格（最多兩位小數），或留空。');
+    let nextForm = { ...form, price };
     if (nextForm.photo && !/^https:\/\//i.test(nextForm.photo)) {
       if (!auth.logged) return Alert.alert('請先登入', '雲端圖片上傳需要先登入 Google 帳號。');
       setUploadingPhoto(true);
@@ -1154,6 +1160,17 @@ export default function App() {
                   </Pressable>
                 </View>
               </View>
+              <Text style={s.secLabel}>購入價格（NT$，選填）</Text>
+              <TextInput
+                accessibilityLabel="購入價格"
+                value={priceInput}
+                onChangeText={setPriceInput}
+                keyboardType="decimal-pad"
+                placeholder="例如 350（贈品可輸入 0）"
+                placeholderTextColor={HEISEI.colors.textMuted}
+                style={[s.input, { paddingVertical: 10 }]}
+              />
+              <Text style={[s.sub, { marginTop: 4 }]}>發表社群評論時會自動帶入此價格。</Text>
               <TextInput
                 value={form.notes}
                 onChangeText={(v) => setForm({ ...form, notes: v })}
@@ -1503,6 +1520,7 @@ export default function App() {
                   {(
                     [
                       ['分類', detail.category],
+                      ['購入價格', formatPrice(detail.price)],
                       ['效期', detail.expiry || '無期限'],
                       ['狀態', detail.status === 'finished' ? '已空瓶' : '使用中'],
                       ['累計使用', `${detail.useCount || 0} 次`],

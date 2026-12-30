@@ -13,6 +13,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { APP_THEMES, AppTheme, getDaysLeft, HEISEI, Product, ThemeMode } from '../theme';
+import { formatPrice } from '../src/pricing';
 
 type AppProduct = Product & { useCount?: number };
 
@@ -428,6 +429,7 @@ export const ProductsScreen: React.FC<Props> = ({
                   <Text style={[s.title, { marginVertical: 2, color: T.text }]} numberOfLines={1}>
                     {p.name}
                   </Text>
+                  <Text style={[s.sub, { color: T.sub, marginBottom: 3 }]} numberOfLines={1}>{formatPrice(p.price)}</Text>
                   <View style={s.row}>
                     <Text style={[s.sub, { color: T.sub }]}>{p.zone}</Text>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 1 }}>

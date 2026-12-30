@@ -28,14 +28,6 @@
         {
           "backgroundColor": "#000000"
         }
-      ],
-      [
-        "expo-build-properties",
-        {
-          "android": {
-            "cmakeVersion": "3.31.6"
-          }
-        }
       ]
     ],
     "extra": {
