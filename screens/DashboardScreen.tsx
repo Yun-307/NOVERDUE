@@ -1,12 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Alert,
-  Animated,
-  Dimensions,
   Image,
   Keyboard,
-  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -19,24 +17,22 @@ import {
   APP_THEMES,
   AppTheme,
   COMMUNITY_API_URL,
-  getDaysLeft,
   CommunityPost,
-  PERSONA_OPTIONS,
   Product,
-  REVIEW_TAGS,
   Tab,
   ThemeMode,
 } from '../theme';
-import { SheetModal } from '../components/HeiseiUI';
 import { CommunityFilterSheet } from '../components/CommunityFilterSheet';
+import { CommunityProductSummary, CommunityReviewSheet } from '../components/CommunityReviewSheet';
 import { emptyCommunityFilters, filterCommunityPosts, hasCommunityFilters, normalizePersona } from '../src/communityFilters';
-import { formatPrice, normalizePrice } from '../src/pricing';
-import EggBadgeButton from '../components/EggBadgeButton';
-import { DailyOmikuji } from '../components/DailyOmikuji';
+import { normalizePrice } from '../src/pricing';
+import { communityLevelSuffix } from '../src/communityMetadata';
+import { createCommunityPost } from '../src/communityPublish';
+import { isProductExpiring, getProductDaysLeft, productStatusLabel, expiryReminderLabel, taipeiToday } from '../src/productExpiry';
+import { hasCommunityPostId, sameCommunityPostId, withoutCommunityPostId } from '../src/communityPostIdentity';
 
 type AppProduct = Product & { useCount?: number };
 
-const { width: SCREEN_W } = Dimensions.get('window');
 
 const stripPersonaSuffix = normalizePersona;
 
@@ -68,11 +64,11 @@ type Props = {
   myPostIds: string[];
   setMyPostIds: React.Dispatch<React.SetStateAction<string[]>>;
   commLoading: boolean;
+  currentLevel: number;
   onFetchPosts: () => void;
   onNavigateTab: (nextTab: Tab, subProd?: 'all' | 'using' | 'finished' | 'expiring') => void;
   onOpenProductDetail: (id: string) => void;
   onGoAdd: () => void;
-  onPet: () => void;
   showToast: (msg: string) => void;
   themeMode?: ThemeMode;
   T?: AppTheme;
@@ -90,46 +86,14 @@ export const DashboardScreen: React.FC<Props> = ({
   myPostIds,
   setMyPostIds,
   commLoading,
+  currentLevel,
   onFetchPosts,
   onNavigateTab,
   onOpenProductDetail,
   onGoAdd,
-  onPet,
   showToast,
   T = APP_THEMES.warm,
 }) => {
-  // ===== 可自由拖曳的「蛋」浮標（預設右下角） =====
-  const eggPos = useRef(new Animated.ValueXY({ x: SCREEN_W - 84, y: 420 })).current;
-  const eggPan = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => false,
-      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 5 || Math.abs(g.dy) > 5,
-      onPanResponderGrant: () => {
-        eggPos.extractOffset();
-      },
-      onPanResponderMove: Animated.event([null, { dx: eggPos.x, dy: eggPos.y }], {
-        useNativeDriver: false,
-      }),
-      onPanResponderRelease: () => {
-        eggPos.flattenOffset();
-      },
-    })
-  ).current;
-// ===== 蛋的抽籤功能狀態 =====
-  const [showEggDraw, setShowEggDraw] = useState(false);
-  const [drawnProduct, setDrawnProduct] = useState<AppProduct | null>(null);
-
-  const handleEggDraw = () => {
-    if (!using.length) {
-      showToast('化妝櫃目前沒有使用中的商品可以抽籤喔');
-      return;
-    }
-    const randomIdx = Math.floor(Math.random() * using.length);
-    setDrawnProduct(using[randomIdx]);
-    setShowEggDraw(true);
-  };
-  // ===== 蛋浮標開關（顯示原本的 DailyOmikuji 靈籤） =====
-  const [showOmikuji, setShowOmikuji] = useState(false);
   // ===== 社群牆狀態 =====
   const [commSearch, setCommSearch] = useState('');
   const [commSearchFocused, setCommSearchFocused] = useState(false);
@@ -166,6 +130,14 @@ export const DashboardScreen: React.FC<Props> = ({
   const [commSubmitting, setCommSubmitting] = useState(false);
   const [showCommModal, setShowCommModal] = useState(false);
   const [editingPost, setEditingPost] = useState<CommunityPost | null>(null);
+  const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
+  const selectedPost = posts.find(post => sameCommunityPostId(post.id, selectedPostId)) ?? null;
+
+  const openPostDetail = (post: CommunityPost) => {
+    Keyboard.dismiss();
+    setCommSearchFocused(false);
+    setSelectedPostId(String(post.id));
+  };
   const [commForm, setCommForm] = useState(blankReview());
 
   const hasActiveFilter = hasCommunityFilters(filters);
@@ -200,6 +172,13 @@ export const DashboardScreen: React.FC<Props> = ({
   }, [using]);
 
   // 雙欄推薦：沿用原有商品資料，不影響常用單品與冷宮喚醒區塊。
+  const [today, setToday] = useState(() => taipeiToday());
+  useEffect(() => {
+    const refresh = () => setToday(taipeiToday());
+    const timer = setInterval(refresh, 60000);
+    const appState = AppState.addEventListener('change', (state) => { if (state === 'active') refresh(); });
+    return () => { clearInterval(timer); appState.remove(); };
+  }, []);
   const recommendFeed = useMemo(() => {
     const seen = new Set<string>();
     const items: { product: AppProduct; reason: string; urgent: boolean; ratio: number }[] = [];
@@ -209,11 +188,12 @@ export const DashboardScreen: React.FC<Props> = ({
       const ratio = items.length % 4 === 0 || items.length % 4 === 3 ? 4 / 5 : 1;
       items.push({ product, reason, urgent, ratio });
     };
-    using.forEach((p) => {
-      if (!p.expiry) return;
-      const days = getDaysLeft(p.expiry);
-      if (days <= 30) add(p, days <= 0 ? '已過期，請留意' : `剩 ${days} 天到期`, true);
-    });
+    products.filter((p) => isProductExpiring(p, today))
+      .sort((a, b) => getProductDaysLeft(a, today) - getProductDaysLeft(b, today))
+      .forEach((p) => {
+        const reason = expiryReminderLabel(p, today);
+        add(p, `${productStatusLabel(p.status)} · ${reason}`, true);
+      });
     using.filter((p) => typeof p.rating === 'number' && p.rating >= 4)
       .sort((a, b) => (b.rating || 0) - (a.rating || 0))
       .forEach((p) => add(p, `高分愛用 ★ ${(p.rating || 0).toFixed(1)}`));
@@ -221,7 +201,7 @@ export const DashboardScreen: React.FC<Props> = ({
     neglectedProducts.forEach((p) => add(p, p.useCount ? `僅用 ${p.useCount} 次` : '很久沒拿'));
     using.forEach((p) => add(p, p.category));
     return [items.filter((_, i) => i % 2 === 0), items.filter((_, i) => i % 2 === 1)];
-  }, [using, neglectedProducts]);
+  }, [products, using, neglectedProducts, today]);
 
   const openCommunityForm = () => {
     if (!products.length) {
@@ -230,12 +210,15 @@ export const DashboardScreen: React.FC<Props> = ({
         { text: '前往新增', onPress: onGoAdd },
       ]);
     }
+    setSelectedPostId(null);
     setEditingPost(null);
     setCommForm(blankReview(products[0].id));
     setShowCommModal(true);
   };
 
   const openEditCommunityPost = (post: CommunityPost) => {
+    if (!hasCommunityPostId(myPostIds, post.id)) return;
+    setSelectedPostId(null);
     setEditingPost(post);
     setCommForm({
       productId: '',
@@ -266,7 +249,7 @@ export const DashboardScreen: React.FC<Props> = ({
         ).json();
         if (json.success) {
           setPosts((prev) =>
-            prev.map((p) => (p.id === editingPost.id ? { ...p, ...updatedFields } : p))
+            prev.map((p) => (sameCommunityPostId(p.id, editingPost.id) ? { ...p, ...updatedFields } : p))
           );
           setEditingPost(null);
           setShowCommModal(false);
@@ -294,29 +277,27 @@ export const DashboardScreen: React.FC<Props> = ({
       name: targetProd.name,
       category: targetProd.category,
       price: normalizePrice(targetProd.price),
+      level: currentLevel,
       rating: commForm.rating,
       tags: commForm.tags,
       text: commForm.text.trim(),
     };
 
     try {
-      const json = await (await postSheet(payload)).json();
-      if (json.success) {
-        setPosts((prev) => [{ ...payload, timestamp: new Date().toISOString(), likes: 0 }, ...prev]);
-        setMyPostIds((prev) => (prev.includes(payload.id) ? prev : [...prev, payload.id]));
-        setShowCommModal(false);
-        showToast('已發佈至雲端社群牆');
-      } else {
-        Alert.alert('發佈失敗', json.message || 'Google 試算表寫入異常，請稍後再試');
-      }
-    } catch {
-      Alert.alert('網路錯誤', '無法連線至 Google 試算表，請檢查網路狀態');
+      const saved = await createCommunityPost(COMMUNITY_API_URL, payload);
+      setPosts((prev) => [saved, ...prev.filter(post => !sameCommunityPostId(post.id, saved.id))]);
+      setMyPostIds((prev) => (hasCommunityPostId(prev, saved.id) ? prev : [...prev, saved.id]));
+      setShowCommModal(false);
+      showToast('已發佈至雲端社群牆');
+    } catch (error) {
+      Alert.alert('發佈提示', error instanceof Error ? error.message : '無法連線至 Google 試算表，請檢查網路狀態');
     } finally {
       setCommSubmitting(false);
     }
   };
 
   const handleDeleteCommunityPost = (post: CommunityPost) => {
+    if (!hasCommunityPostId(myPostIds, post.id)) return;
     Alert.alert('刪除評論', `確定要刪除「${post.brand} ${post.name}」的這篇實測評論嗎？`, [
       { text: '取消', style: 'cancel' },
       {
@@ -326,8 +307,9 @@ export const DashboardScreen: React.FC<Props> = ({
           try {
             const json = await (await postSheet({ action: 'delete', id: post.id })).json();
             if (json.success) {
-              setPosts((prev) => prev.filter((p) => p.id !== post.id));
-              setMyPostIds((prev) => prev.filter((id) => id !== post.id));
+              setPosts((prev) => prev.filter(p => !sameCommunityPostId(p.id, post.id)));
+              setMyPostIds((prev) => withoutCommunityPostId(prev, post.id));
+              setSelectedPostId(id => sameCommunityPostId(id, post.id) ? null : id);
               showToast('已刪除評論');
             } else {
               Alert.alert('刪除失敗', '請確認 Google Apps Script 已支援 delete 功能');
@@ -341,13 +323,13 @@ export const DashboardScreen: React.FC<Props> = ({
   };
 
   const handleLikePost = (post: CommunityPost) => {
-    const liked = likedPostIds.includes(post.id);
+    const liked = hasCommunityPostId(likedPostIds, post.id);
     const delta = liked ? -1 : 1;
     setLikedPostIds((prev) =>
-      liked ? prev.filter((id) => id !== post.id) : [...prev, post.id]
+      liked ? withoutCommunityPostId(prev, post.id) : [...prev, String(post.id)]
     );
     setPosts((prev) =>
-      prev.map((p) => (p.id === post.id ? { ...p, likes: Math.max(0, p.likes + delta) } : p))
+      prev.map((p) => (sameCommunityPostId(p.id, post.id) ? { ...p, likes: Math.max(0, (Number(p.likes) || 0) + delta) } : p))
     );
     postSheet({ action: 'like', id: post.id, delta }).catch(() => {});
   };
@@ -443,22 +425,30 @@ export const DashboardScreen: React.FC<Props> = ({
             </View>
           ) : visiblePosts.length ? (
             visiblePosts.map((c) => {
-              const isLiked = likedPostIds.includes(c.id);
-              const isMine = myPostIds.includes(c.id);
+              const isLiked = hasCommunityPostId(likedPostIds, c.id);
+              const isMine = hasCommunityPostId(myPostIds, c.id);
               const avatarChar = String(c.anonName || '').trim().slice(0, 1) || '匿';
               return (
                 <View key={c.id} style={[s.post, { backgroundColor: T.bg, borderBottomColor: T.border }]}>
                   <View style={s.postHeader}>
-                    <View style={[s.avatar, { backgroundColor: T.surface, borderColor: T.border }]}>
-                      <Text style={[s.avatarTxt, { color: T.text }]}>{avatarChar}</Text>
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={[s.authorLine, { color: T.text }]} numberOfLines={1}>
-                        <Text style={{ fontWeight: '600' }}>{c.anonName || '匿名美妝控'}</Text>
-                        <Text style={{ color: T.sub }}> · {stripPersonaSuffix(c.persona)}</Text>
-                      </Text>
-                      <Text style={[s.timeTxt, { color: T.sub }]}>{formatPostTime(c.timestamp)}</Text>
-                    </View>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`查看 ${c.anonName || '匿名美妝控'} 的評論`}
+                      onPress={() => openPostDetail(c)}
+                      style={s.postAuthorTouch}
+                    >
+                      <View style={[s.avatar, { backgroundColor: T.surface, borderColor: T.border }]}>
+                        <Text style={[s.avatarTxt, { color: T.text }]}>{avatarChar}</Text>
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[s.authorLine, { color: T.text }]}>
+                          <Text style={{ fontWeight: '600' }}>{c.anonName || '匿名美妝控'}</Text>
+                          <Text style={{ color: T.sub }}> · {stripPersonaSuffix(c.persona)}{communityLevelSuffix(c.level)}</Text>
+                        </Text>
+                        <Text style={[s.timeTxt, { color: T.sub }]}>{formatPostTime(c.timestamp)}</Text>
+                      </View>
+                    </Pressable>
                     {isMine && (
                       <Pressable
                         onPress={() =>
@@ -475,7 +465,12 @@ export const DashboardScreen: React.FC<Props> = ({
                     )}
                   </View>
 
-                  <View style={s.postContent}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`查看 ${c.brand} ${c.name} 的完整評論`}
+                    onPress={() => openPostDetail(c)}
+                    style={s.postContent}
+                  >
                     <View style={s.ratingRow}>
                       {[1, 2, 3, 4, 5].map((n) => (
                         <Ionicons
@@ -492,17 +487,10 @@ export const DashboardScreen: React.FC<Props> = ({
                         {c.tags.map((t) => `#${t}`).join('  ')}
                       </Text>
                     )}
-                    <View style={[s.prodRow, { backgroundColor: T.surface, borderColor: T.border }]}>
-                      <Text style={[s.prodTxt, { color: T.text }]} numberOfLines={1}>
-                        <Text style={{ fontWeight: '600', color: T.sub }}>{c.category}</Text>
-                        {'  '}
-                        {c.brand} · {c.name}
-                      </Text>
-                      <Text style={{ fontSize: 13, fontWeight: '600', color: T.sub, marginTop: 4 }}>
-                        {formatPrice(c.price)}
-                      </Text>
+                    <View style={{ marginTop: 10 }}>
+                      <CommunityProductSummary product={c} T={T} />
                     </View>
-                  </View>
+                  </Pressable>
 
                   <View style={s.actionRow}>
                     <Pressable onPress={() => handleLikePost(c)} style={s.actionBtn} hitSlop={8}>
@@ -516,6 +504,15 @@ export const DashboardScreen: React.FC<Props> = ({
                           {c.likes}
                         </Text>
                       )}
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => openPostDetail(c)}
+                      style={s.detailLink}
+                      hitSlop={6}
+                    >
+                      <Text style={{ color: T.sub, fontSize: 13, fontWeight: '600' }}>查看詳情</Text>
+                      <Ionicons name="chevron-forward" size={14} color={T.sub} />
                     </Pressable>
                   </View>
                 </View>
@@ -585,7 +582,7 @@ export const DashboardScreen: React.FC<Props> = ({
           </View>
 
           {/* 同學版雙欄瀑布流：保留主版的常用單品與冷宮喚醒，不直接覆蓋 */}
-          {using.length > 0 && (
+          {recommendFeed.some(column => column.length > 0) && (
             <View style={[s.section, { borderBottomColor: T.border }]}>
               <Text style={[s.secTitle, { color: T.text, marginBottom: 12 }]}>為你推薦・雙欄探索</Text>
               <View style={s.xhsColumns}>
@@ -676,21 +673,6 @@ export const DashboardScreen: React.FC<Props> = ({
         </>
       )}
 
-      {/* 右下角：可自由拖曳的「蛋」浮標（僅在首頁出現） */}
-      <Animated.View
-        {...eggPan.panHandlers}
-        style={[
-          s.floatingEgg,
-          { transform: [{ translateX: eggPos.x }, { translateY: eggPos.y }] },
-        ]}
-      >
-        <Pressable
-          onPress={() => setShowOmikuji(true)}
-          style={({ pressed }) => [pressed && { transform: [{ scale: 0.92 }] }]}
-        >
-          <EggBadgeButton size={58} isOpen={showOmikuji} accentColor="#FFFDF8" />
-        </Pressable>
-      </Animated.View>
       {/* 篩選彈窗 */}
       <CommunityFilterSheet
         visible={showFilterModal}
@@ -703,170 +685,36 @@ export const DashboardScreen: React.FC<Props> = ({
         T={T}
       />
 
-      {/* 發表 / 編輯貼文彈窗 */}
-      <SheetModal
-        visible={showCommModal}
+      {/* 完整評論 / 發表 / 編輯：同一個原生 Modal */}
+      <CommunityReviewSheet
+        showComposer={showCommModal}
+        selectedPost={selectedPost}
+        editingPost={editingPost}
+        form={commForm}
+        setForm={setCommForm}
+        products={products}
+        submitting={commSubmitting}
+        liked={!!selectedPost && hasCommunityPostId(likedPostIds, selectedPost.id)}
+        isMine={!!selectedPost && hasCommunityPostId(myPostIds, selectedPost.id)}
+        onLike={handleLikePost}
+        onEdit={openEditCommunityPost}
+        onDelete={handleDeleteCommunityPost}
         onClose={() => {
+          setSelectedPostId(null);
           setEditingPost(null);
           setShowCommModal(false);
         }}
-        title={editingPost ? '編輯貼文' : '發表實測貼文'}
-        maxHeight="88%"
-      >
-        <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} style={{ marginTop: 8 }}>
-          <Text style={s.secLabel}>
-            1. {editingPost ? '評論的單品（固定不可更改）' : '選擇要評論的化妝櫃單品'}
-          </Text>
-          {editingPost ? (
-            <View style={[s.prodRow, { backgroundColor: '#FAFAFA', borderColor: '#EFEFEF' }]}>
-              <Text style={[s.prodTxt, { color: '#262626' }]} numberOfLines={1}>
-                <Text style={{ fontWeight: '600', color: '#8E8E8E' }}>{editingPost.category}</Text>
-                {'  '}
-                {editingPost.brand} · {editingPost.name}
-              </Text>
-            </View>
-          ) : (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 6 }}>
-              {products.map((p) => {
-                const isSel = commForm.productId === p.id;
-                return (
-                  <Pressable
-                    key={p.id}
-                    onPress={() => setCommForm((f) => ({ ...f, productId: p.id }))}
-                    style={[s.selectProdChip, isSel && { backgroundColor: '#262626' }]}
-                  >
-                    <Text style={{ fontSize: 12, color: isSel ? '#FFFFFF' : '#8E8E8E' }}>{p.category}</Text>
-                    <Text style={{ fontSize: 14, fontWeight: '600', color: isSel ? '#FFFFFF' : '#262626' }} numberOfLines={1}>
-                      {p.brand} {p.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          )}
-          <View style={{ paddingVertical: 10, paddingHorizontal: 12, borderRadius: 8, backgroundColor: T.inputBg, marginTop: 4 }}>
-            <Text style={{ color: T.text, fontSize: 14, fontWeight: '600' }}>
-              購入價格：{formatPrice(editingPost ? editingPost.price : products.find(p => p.id === commForm.productId)?.price)}
-            </Text>
-            <Text style={{ color: T.sub, fontSize: 12, marginTop: 4 }}>
-              {editingPost ? '保留發表時的價格' : '自動帶入商品資料，若需修改請到商品詳情編輯。此價格將公開顯示。'}
-            </Text>
-          </View>
-          <Text style={s.secLabel}>2. 設定匿名身分</Text>
-          <TextInput
-            value={commForm.anonName}
-            onChangeText={(v) => setCommForm((f) => ({ ...f, anonName: v }))}
-            placeholder="自訂匿名暱稱（留空則顯示「匿名美妝控」）"
-            placeholderTextColor="#8E8E8E"
-            style={[s.input, { marginBottom: 8 }]}
-          />
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-            {PERSONA_OPTIONS.map((p) => {
-              const label = stripPersonaSuffix(p);
-              const active = commForm.persona === label;
-              return (
-                <Pressable
-                  key={label}
-                  onPress={() => setCommForm((f) => ({ ...f, persona: label }))}
-                  style={[s.filterChip, active && { backgroundColor: '#262626' }]}
-                >
-                  <Text style={[s.pillTxt, active && { color: '#FFFFFF' }]}>{label}</Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <Text style={s.secLabel}>3. 整體推薦星級（{commForm.rating} / 5 星）</Text>
-          <View style={{ flexDirection: 'row', gap: 10, marginBottom: 6 }}>
-            {[1, 2, 3, 4, 5].map((n) => (
-              <Pressable key={n} onPress={() => setCommForm((f) => ({ ...f, rating: n }))} style={{ padding: 4 }}>
-                <Ionicons
-                  name={n <= commForm.rating ? 'star' : 'star-outline'}
-                  size={28}
-                  color={n <= commForm.rating ? '#262626' : '#DBDBDB'}
-                />
-              </Pressable>
-            ))}
-          </View>
-          <Text style={s.secLabel}>4. 選擇實測感受標籤（可多選）</Text>
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-            {REVIEW_TAGS.map((tag) => {
-              const active = commForm.tags.includes(tag);
-              return (
-                <Pressable
-                  key={tag}
-                  onPress={() =>
-                    setCommForm((f) => ({
-                      ...f,
-                      tags: active ? f.tags.filter((t) => t !== tag) : [...f.tags, tag],
-                    }))
-                  }
-                  style={[s.filterChip, active && { backgroundColor: '#262626' }]}
-                >
-                  <Text style={[s.pillTxt, active && { color: '#FFFFFF' }]}>#{tag}</Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <Text style={s.secLabel}>5. 撰寫總評論心得</Text>
-          <TextInput
-            value={commForm.text}
-            onChangeText={(v) => setCommForm((f) => ({ ...f, text: v }))}
-            placeholder="分享質地、持妝度、顯色度或是否會回購..."
-            placeholderTextColor="#8E8E8E"
-            multiline
-            numberOfLines={4}
-            textAlignVertical="top"
-            style={[s.input, { minHeight: 92 }]}
-          />
-          <View style={{ flexDirection: 'row', gap: 10, marginTop: 18, marginBottom: 10 }}>
-            <Pressable
-              onPress={() => {
-                setEditingPost(null);
-                setShowCommModal(false);
-              }}
-              style={s.btnCancel}
-            >
-              <Text style={s.modalBtnTxt}>取消</Text>
-            </Pressable>
-            <Pressable
-              onPress={handlePublishReview}
-              disabled={commSubmitting}
-              style={[s.btnConfirm, commSubmitting && { opacity: 0.6 }]}
-            >
-              <Text style={[s.modalBtnTxt, { color: '#FFFFFF' }]}>
-                {commSubmitting ? (editingPost ? '儲存中...' : '發佈中...') : editingPost ? '儲存修改' : '發佈貼文'}
-              </Text>
-            </Pressable>
-          </View>
-        </ScrollView>
-      </SheetModal>
-     {/* 蛋的靈籤彈窗（直接呼叫原本的 DailyOmikuji） */}
-      <SheetModal
-        visible={showOmikuji}
-        onClose={() => setShowOmikuji(false)}
-        title="今日靈籤"
-      >
-        <View style={{ paddingVertical: 8 }}>
-          <DailyOmikuji
-            cosmetics={using}
-            onOpenProduct={(p) => {
-              setShowOmikuji(false);
-              onOpenProductDetail(p.id);
-            }}
-            onGoAdd={() => {
-              setShowOmikuji(false);
-              onGoAdd();
-            }}
-          />
-        </View>
-      </SheetModal>
+        onPublish={handlePublishReview}
+        T={T}
+      />
     </View>
   );
 };
 
 const s = StyleSheet.create({
+  postAuthorTouch: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  detailLink: { marginLeft: 'auto', flexDirection: 'row', alignItems: 'center', gap: 3, paddingVertical: 4, paddingRight: 2 },
   pageWrap: { marginHorizontal: -16, minHeight: 620 },
-  floatingEgg: { position: 'absolute', top: 0, left: 0, zIndex: 99 },
   hotSearchWrap: { paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth },
   hotTitle: { fontSize: 12, marginBottom: 8, fontWeight: '600' },
   hotRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
@@ -891,8 +739,6 @@ const s = StyleSheet.create({
   ratingRow: { flexDirection: 'row', alignItems: 'center', gap: 2, marginBottom: 8 },
   bodyTxt: { fontSize: 15, lineHeight: 22 },
   hashtagLine: { marginTop: 8, fontSize: 14 },
-  prodRow: { marginTop: 10, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
-  prodTxt: { fontSize: 13 },
   actionRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, marginTop: 10 },
   actionBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, padding: 2 },
   likeCount: { fontSize: 14, fontWeight: '600' },
@@ -925,12 +771,4 @@ const s = StyleSheet.create({
   xhsTitle: { fontSize: 14, fontWeight: '600', lineHeight: 19 },
   xhsReason: { fontSize: 12, fontWeight: '500', marginTop: 4 },
   emptyCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 24, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth },
-  secLabel: { fontSize: 14, fontWeight: '600', color: '#262626', marginTop: 14, marginBottom: 8 },
-  filterChip: { backgroundColor: '#F2F2F2', borderRadius: 8, paddingVertical: 8, paddingHorizontal: 14 },
-  pillTxt: { fontSize: 12, color: '#262626', fontWeight: '500' },
-  selectProdChip: { backgroundColor: '#F5F5F5', borderRadius: 10, paddingVertical: 10, paddingHorizontal: 14, marginRight: 8, maxWidth: 185 },
-  input: { backgroundColor: '#F5F5F5', borderRadius: 10, padding: 12, color: '#262626', fontSize: 14 },
-  btnCancel: { flex: 1, paddingVertical: 13, borderRadius: 10, backgroundColor: '#EFEFEF', alignItems: 'center' },
-  btnConfirm: { flex: 1, paddingVertical: 13, borderRadius: 10, backgroundColor: '#262626', alignItems: 'center' },
-  modalBtnTxt: { fontSize: 15, fontWeight: '600', color: '#262626' },
 });

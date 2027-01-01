@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Animated,
   Image,
   Modal,
   Pressable,
@@ -11,7 +12,11 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { AppTheme, CommunityPost, Product } from '../theme';
-import { formatPrice } from '../src/pricing';
+import { getEffectiveExpiry, productStatusLabel } from '../src/productExpiry';
+import { CommunityPostDetailContent, CommunityProductSummary } from '../components/CommunityReviewSheet';
+import { hasCommunityPostId, sameCommunityPostId } from '../src/communityPostIdentity';
+import { communityLevelSuffix } from '../src/communityMetadata';
+import { useSheetDrag } from '../hooks/useSheetDrag';
 
 type FavTab = 'products' | 'posts';
 
@@ -37,19 +42,30 @@ export const FavoritesScreen = ({
   onOpenProductDetail: (id: string) => void;
 }) => {
   const [activeTab, setActiveTab] = useState<FavTab>('products');
+  const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
+  const selectedPost = posts.find(post => sameCommunityPostId(post.id, selectedPostId)) ?? null;
+  useEffect(() => {
+    if (!visible) setSelectedPostId(null);
+  }, [visible]);
+  const closePost = () => setSelectedPostId(null);
+  const { translateY, panHandlers } = useSheetDrag(visible && !!selectedPost, closePost);
+  const goBack = () => {
+    if (selectedPost) setSelectedPostId(null);
+    else onClose();
+  };
 
   const likedProducts = products.filter((p) => p.liked);
-  const likedPosts = posts.filter((post) => likedPostIds.includes(post.id));
+  const likedPosts = posts.filter(post => hasCommunityPostId(likedPostIds, post.id));
 
   return (
-    <Modal animationType="slide" onRequestClose={onClose} visible={visible}>
+    <Modal animationType="slide" onRequestClose={goBack} visible={visible}>
       <SafeAreaView
         edges={['top', 'bottom']}
         style={[s.safe, { backgroundColor: T.bg }]}
       >
         {/* 頂部導覽列：左返回、中置中雙分頁 */}
         <View style={[s.header, { borderBottomColor: T.border }]}>
-          <Pressable hitSlop={10} onPress={onClose} style={s.backBtn}>
+          <Pressable hitSlop={10} accessibilityRole="button" accessibilityLabel="返回" onPress={goBack} style={s.backBtn}>
             <Ionicons color={T.text} name="chevron-back" size={24} />
           </Pressable>
 
@@ -137,11 +153,9 @@ export const FavoritesScreen = ({
                     >
                       {p.name}
                     </Text>
-                    {!!p.expiry && (
-                      <Text style={[s.prodMeta, { color: T.sub }]}>
-                        效期 {p.expiry}
-                      </Text>
-                    )}
+                    <Text style={[s.prodMeta, { color: T.sub }]}>
+                      {productStatusLabel(p.status)} · {getEffectiveExpiry(p) || '效期待補'}
+                    </Text>
                   </View>
 
                   <Pressable
@@ -170,32 +184,29 @@ export const FavoritesScreen = ({
                 key={post.id}
                 style={[s.postRow, { borderBottomColor: T.border }]}
               >
-                <View style={[s.avatar, { backgroundColor: T.surface }]}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="查看貼文詳情"
+                  onPress={() => setSelectedPostId(String(post.id))}
+                  style={[s.avatar, { backgroundColor: T.surface }]}
+                >
                   <Text style={[s.avatarTxt, { color: T.text }]}>
                     {(post.anonName || '匿').slice(0, 1)}
                   </Text>
-                </View>
+                </Pressable>
 
-                <View style={{ flex: 1 }}>
-                  <View style={s.postHead}>
-                    <Text style={[s.postAuthor, { color: T.text }]}>
-                      {post.anonName}
-                    </Text>
-                    <Text style={[s.postMeta, { color: T.sub }]}>
-                      {post.persona} · {post.brand}
-                    </Text>
-                  </View>
-                  <Text style={[s.postProduct, { color: T.text }]}>
-                    {post.name}
-                  </Text>
-                  <Text style={[s.postMeta, { color: T.sub }]}>{formatPrice(post.price)}</Text>
-                  <Text style={[s.postBody, { color: T.text }]}>
-                    {post.text}
-                  </Text>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Pressable accessibilityRole="button" onPress={() => setSelectedPostId(String(post.id))}>
+                    <Text style={[s.postAuthor, { color: T.text }]}>{post.anonName || '匿名美妝控'}</Text>
+                    <Text style={[s.postMeta, { color: T.sub, marginBottom: 8 }]}>{post.persona}{communityLevelSuffix(post.level)}</Text>
+                    <CommunityProductSummary product={post} T={T} />
+                    <Text style={[s.postBody, { color: T.text, marginTop: 6 }]}>{post.text}</Text>
+                    <Text style={[s.postMeta, { color: T.sub, marginTop: 6 }]}>查看詳情 ›</Text>
+                  </Pressable>
                   <View style={s.postActions}>
                     <Pressable
                       hitSlop={8}
-                      onPress={() => onTogglePostLike(post.id)}
+                      onPress={() => onTogglePostLike(likedPostIds.find(id => sameCommunityPostId(id, post.id)) ?? post.id)}
                       style={s.likeAction}
                     >
                       <Ionicons color={T.heart} name="heart" size={19} />
@@ -216,6 +227,27 @@ export const FavoritesScreen = ({
             </View>
           )}
         </ScrollView>
+        {selectedPost && (
+          <View style={s.detailOverlay}>
+            <Pressable style={StyleSheet.absoluteFill} onPress={closePost} accessibilityLabel="關閉貼文詳情" />
+            <Animated.View accessibilityViewIsModal style={[s.detailSheet, { backgroundColor: T.bg, transform: [{ translateY }] }]}>
+              <View {...panHandlers} style={s.detailDrag}>
+                <View style={[s.detailGrab, { backgroundColor: T.border }]} />
+                <View style={s.detailHeader}>
+                  <Text style={[s.tabTxt, { color: T.text, fontWeight: '700' }]}>貼文詳情</Text>
+                  <Pressable hitSlop={8} onPress={closePost}><Text style={{ color: T.sub }}>關閉</Text></Pressable>
+                </View>
+              </View>
+              <CommunityPostDetailContent
+                key={selectedPost.id}
+                post={selectedPost}
+                liked={hasCommunityPostId(likedPostIds, selectedPost.id)}
+                isMine={false}
+                T={T}
+              />
+            </Animated.View>
+          </View>
+        )}
       </SafeAreaView>
     </Modal>
   );
@@ -223,6 +255,11 @@ export const FavoritesScreen = ({
 
 const s = StyleSheet.create({
   safe: { flex: 1 },
+  detailOverlay: { ...StyleSheet.absoluteFill, justifyContent: 'flex-end', backgroundColor: 'rgba(62,50,40,0.32)' },
+  detailSheet: { height: '88%', borderTopLeftRadius: 22, borderTopRightRadius: 22, overflow: 'hidden' },
+  detailDrag: { paddingTop: 10, paddingBottom: 8, paddingHorizontal: 20 },
+  detailGrab: { width: 40, height: 4, borderRadius: 2, alignSelf: 'center', marginBottom: 12 },
+  detailHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   header: {
     height: 52,
     flexDirection: 'row',

@@ -1,42 +1,15 @@
 import React, { useMemo, useState } from 'react';
-import { Image, ImageSourcePropType, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { APP_THEMES, AppTheme, getDaysLeft, getTodayStr, HEISEI, Product, ThemeMode, Tone, TONE_BG } from '../theme';
-import { AnimalKind, OraclePaperModal } from '../components/HeiseiUI';
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { getEffectiveExpiry } from '../src/productExpiry';
+import { getCategoryStats } from '../src/categoryStats';
+import { APP_THEMES, AppTheme, getTodayStr, HEISEI, Product, ThemeMode, TONE_BG } from '../theme';
+import { OraclePaperModal } from '../components/HeiseiUI';
 import EggBadgeButton from '../components/EggBadgeButton';
 
 type AppProduct = Product & { useCount?: number };
 
-export type BadgeItem = {
-  animal: AnimalKind;
-  name: string;
-  desc: string;
-  value: number;
-  target: number;
-  tone: Tone;
-  isUnlocked: boolean;
-  progress: number;
-};
-
-const BADGE_IMAGES: Record<string, ImageSourcePropType> = {
-  初入美妝: require('../assets/badges/cat1.png'),
-  底妝研究員: require('../assets/badges/cat2.png'),
-  唇彩控: require('../assets/badges/cat3.png'),
-  腮紅收藏家: require('../assets/badges/cat4.png'),
-  眼妝玩家: require('../assets/badges/cat5.png'),
-  心得編輯: require('../assets/badges/cat6.png'),
-  整理達人: require('../assets/badges/cat7.png'),
-  美妝典藏家: require('../assets/badges/cat8.png'),
-};
-
-const CAT_BAR_COLORS = [
-  HEISEI.colors.pink,
-  HEISEI.colors.melon,
-  HEISEI.colors.yellow,
-  HEISEI.colors.lilac,
-  HEISEI.colors.sky,
-  '#F5B994',
-  '#B7C9D3',
-];
+import { BADGE_GROUPS, type BadgeGroupId, type BadgeItem } from '../src/badgeCatalog';
+import { BADGE_IMAGES } from '../src/badgeImages';
 
 type Props = {
   subStat: 'badges' | 'charts';
@@ -60,7 +33,12 @@ export const StatsScreen: React.FC<Props> = ({
   onOpenProductDetail,
   T = APP_THEMES.warm,
 }) => {
-  const [selectedBadge, setSelectedBadge] = useState<BadgeItem | null>(null);
+  const [selectedBadgeId, setSelectedBadgeId] = useState<string | null>(null);
+  const [badgeGroup, setBadgeGroup] = useState<BadgeGroupId | 'all'>('all');
+  const selectedBadge = badges.find(b => b.id === selectedBadgeId) ?? null;
+  const unlockedCount = badges.filter(b => b.isUnlocked).length;
+  const visibleGroups = BADGE_GROUPS.filter(g => badgeGroup === 'all' || g.id === badgeGroup);
+
 
   const statsData = useMemo(() => {
     const totalUses = products.reduce((sum, p) => sum + (p.useCount || 0), 0);
@@ -101,19 +79,7 @@ export const StatsScreen: React.FC<Props> = ({
 
     const coldItems = using.filter((p) => (p.useCount || 0) === 0);
 
-    const catCountMap: Record<string, number> = {};
-    products.forEach((p) => {
-      catCountMap[p.category] = (catCountMap[p.category] || 0) + 1;
-    });
-    const categoryStats = Object.entries(catCountMap)
-      .map(([name, count], idx) => ({
-        name,
-        count,
-        pct: products.length ? Math.round((count / products.length) * 100) : 0,
-        color: CAT_BAR_COLORS[idx % CAT_BAR_COLORS.length],
-      }))
-      .sort((a, b) => b.count - a.count)
-      .map((item, idx) => ({ ...item, color: CAT_BAR_COLORS[idx % CAT_BAR_COLORS.length] }));
+    const categoryStats = getCategoryStats(products);
 
     const emptyRate = products.length ? Math.round((finished.length / products.length) * 100) : 0;
 
@@ -135,32 +101,62 @@ export const StatsScreen: React.FC<Props> = ({
   return (
     <View style={[s.pageWrap, { backgroundColor: T.bg }]}>
       {subStat === 'badges' ? (
-        <View style={s.badgeGrid}>
-          {badges.map((b) => {
-            const catImg = BADGE_IMAGES[b.name];
-            return (
-              <Pressable
-                key={b.name}
-                onPress={() => setSelectedBadge(b)}
-                style={({ pressed }) => [s.badgeSlot, pressed && { opacity: 0.7 }]}
-              >
-                {b.isUnlocked && catImg ? (
-                  <Image source={catImg} style={s.catBadgeImg} resizeMode="contain" />
-                ) : (
-                  <EggBadgeButton
-                    size={80}
-                    isOpen={false}
-                    dim
-                    accentColor={TONE_BG[b.tone] || T.surface}
-                  />
-                )}
-                <Text
-                  style={[s.pillTxt, { marginTop: 6, color: T.text, opacity: b.isUnlocked ? 1 : 0.45 }]}
-                  numberOfLines={1}
+        <View>
+          <View style={[s.section, { borderBottomColor: T.border }]}>
+            <View style={s.row}>
+              <Text style={[s.secTitle, { color: T.text }]}>徽章收藏</Text>
+              <Text style={[s.sub, { color: T.sub }]}>已解鎖 {unlockedCount} / {badges.length}</Text>
+            </View>
+            <View style={[s.barTrack, { backgroundColor: T.inputBg, height: 8, marginTop: 12 }]}>
+              <View style={[s.barFill, { backgroundColor: T.btnBg, width: `${badges.length ? Math.round(unlockedCount / badges.length * 100) : 0}%` }]} />
+            </View>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.badgeFilters}>
+              {([{ id: 'all', name: '全部' }, ...BADGE_GROUPS] as const).map(g => (
+                <Pressable
+                  key={g.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: badgeGroup === g.id }}
+                  onPress={() => setBadgeGroup(g.id)}
+                  style={[s.badgeFilter, { backgroundColor: badgeGroup === g.id ? T.btnBg : T.inputBg }]}
                 >
-                  {b.name}
-                </Text>
-              </Pressable>
+                  <Text style={[s.pillTxt, { color: badgeGroup === g.id ? T.btnText : T.text }]}>{g.name}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          </View>
+          {visibleGroups.map(group => {
+            const groupBadges = badges.filter(b => b.group === group.id);
+            return (
+              <View key={group.id} style={[s.badgeSection, { borderBottomColor: T.border }]}>
+                <View style={[s.row, { paddingHorizontal: 16 }]}>
+                  <Text style={[s.secTitle, { color: T.text }]}>{group.name}</Text>
+                  <Text style={[s.sub, { color: T.sub }]}>{groupBadges.filter(b => b.isUnlocked).length} / {groupBadges.length}</Text>
+                </View>
+                <View style={s.badgeGrid}>
+                  {groupBadges.map(b => (
+                    <Pressable
+                      key={b.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${b.name}，${b.isUnlocked ? '已解鎖' : `進度 ${b.value} / ${b.target}`}`}
+                      onPress={() => setSelectedBadgeId(b.id)}
+                      style={({ pressed }) => [s.badgeSlot, pressed && { opacity: 0.7 }]}
+                    >
+                      {b.isUnlocked ? (
+                        <Image source={BADGE_IMAGES[b.image]} style={s.catBadgeImg} resizeMode="contain" />
+                      ) : (
+                        <View pointerEvents="none">
+                          <EggBadgeButton size={80} isOpen={false} dim accentColor={TONE_BG[b.tone] || T.surface} />
+                        </View>
+                      )}
+                      <Text style={[s.pillTxt, { marginTop: 6, color: T.text, textAlign: 'center' }]}>{b.name}</Text>
+                      <Text style={[s.badgeProgress, { color: T.sub }]}>{b.isUnlocked ? '已解鎖' : `${Math.min(b.value, b.target)} / ${b.target}`}</Text>
+                      <View style={[s.barTrack, { width: '72%', height: 4, marginTop: 5, backgroundColor: T.inputBg }]}>
+                        <View style={[s.barFill, { width: `${b.progress}%`, backgroundColor: b.isUnlocked ? '#79AE82' : T.btnBg }]} />
+                      </View>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
             );
           })}
         </View>
@@ -259,13 +255,12 @@ export const StatsScreen: React.FC<Props> = ({
             {statsData.categoryStats.length ? (
               <>
                 <View style={[s.stackedBar, { backgroundColor: T.inputBg }]}>
-                  {statsData.categoryStats.map((item, idx) => (
+                  {statsData.categoryStats.map((item) => (
                     <View
                       key={item.name}
                       style={{
                         flex: item.count,
                         backgroundColor: item.color,
-                        marginRight: idx === statsData.categoryStats.length - 1 ? 0 : 2,
                       }}
                     />
                   ))}
@@ -340,8 +335,8 @@ export const StatsScreen: React.FC<Props> = ({
                     <Text style={[s.title, { color: T.text }]} numberOfLines={1}>{p.name}</Text>
                     <Text style={[s.sub, { color: T.sub }]}>{p.category} · 已用 {p.useCount || 0} 次</Text>
                   </View>
-                  <Text style={[s.sub, { color: getDaysLeft(p.expiry) <= 30 ? T.heart : T.sub }]}>
-                    {p.expiry || '無期限'}
+                  <Text style={[s.sub, { color: T.sub }]}>
+                    {getEffectiveExpiry(p) || '效期未記錄'}
                   </Text>
                 </Pressable>
               ))
@@ -356,7 +351,7 @@ export const StatsScreen: React.FC<Props> = ({
       {selectedBadge && (
         <OraclePaperModal
           visible={!!selectedBadge}
-          onClose={() => setSelectedBadge(null)}
+          onClose={() => setSelectedBadgeId(null)}
           sub="NOVERDUE BADGE ORACLE"
           title={selectedBadge.isUnlocked ? '已解鎖' : '挑戰中'}
           tag={
@@ -367,9 +362,9 @@ export const StatsScreen: React.FC<Props> = ({
           tagTone={selectedBadge.isUnlocked ? 'green' : 'blue'}
         >
           <View style={{ alignItems: 'center', marginVertical: 10 }}>
-            {selectedBadge.isUnlocked && BADGE_IMAGES[selectedBadge.name] ? (
+            {selectedBadge.isUnlocked && BADGE_IMAGES[selectedBadge.image] ? (
               <Image
-                source={BADGE_IMAGES[selectedBadge.name]}
+                source={BADGE_IMAGES[selectedBadge.image]}
                 style={s.catBadgeImgLarge}
                 resizeMode="contain"
               />
@@ -397,7 +392,7 @@ export const StatsScreen: React.FC<Props> = ({
               />
             </View>
           </View>
-          <Pressable onPress={() => setSelectedBadge(null)} style={s.paperCloseBtn}>
+          <Pressable onPress={() => setSelectedBadgeId(null)} style={s.paperCloseBtn}>
             <Text style={s.paperCloseTxt}>{selectedBadge.isUnlocked ? '收下這份成就' : '繼續努力'}</Text>
           </Pressable>
         </OraclePaperModal>
@@ -416,8 +411,12 @@ const s = StyleSheet.create({
   pillTxt: { fontSize: 12, fontWeight: '500' },
   row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   secTitle: { fontSize: 16, fontWeight: '600', letterSpacing: 0.3 },
+  badgeFilters: { gap: 8, paddingTop: 14 },
+  badgeFilter: { borderRadius: 16, paddingVertical: 9, paddingHorizontal: 14 },
+  badgeSection: { paddingTop: 18, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth },
+  badgeProgress: { fontSize: 11, marginTop: 4 },
   badgeGrid: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: 12, paddingTop: 8, rowGap: 10 },
-  badgeSlot: { width: '33.33%', minHeight: 96, alignItems: 'center', justifyContent: 'center', paddingVertical: 8 },
+  badgeSlot: { width: '33.33%', minHeight: 136, alignItems: 'center', justifyContent: 'center', paddingVertical: 8, paddingHorizontal: 3 },
   catBadgeImg: { width: 88, height: 88 },
   catBadgeImgLarge: { width: 140, height: 140 },
   barTrack: { height: 6, borderRadius: 3, overflow: 'hidden' },
@@ -433,7 +432,7 @@ const s = StyleSheet.create({
   rankNum: { width: 18, fontSize: 15, fontWeight: '700', textAlign: 'center' },
   rankThumb: { width: 42, height: 42, borderRadius: 8, overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
   rankUseTxt: { fontSize: 13, fontWeight: '600' },
-  stackedBar: { flexDirection: 'row', height: 12, borderRadius: 6, overflow: 'hidden', marginBottom: 14 },
+  stackedBar: { flexDirection: 'row', height: 14, borderRadius: 7, overflow: 'hidden', marginBottom: 14 },
   legendGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 10 },
   legendItem: { width: '48%', flexDirection: 'row', alignItems: 'center', gap: 8 },
   legendDot: { width: 10, height: 10, borderRadius: 5 },

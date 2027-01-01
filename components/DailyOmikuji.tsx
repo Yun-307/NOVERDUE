@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 
+import { getEffectiveExpiry } from '../src/productExpiry';
 import { HEISEI, Product, TempKey } from '../theme';
 import { OraclePaperModal } from './HeiseiUI';
 import EggBadgeButton from './EggBadgeButton';
@@ -562,7 +563,7 @@ export const DailyOmikuji = ({
                       <View style={om.makeupTex}>
                         <Text style={om.makeupTexTxt}>
                           收納：{m.zone}
-                          {m.expiry ? ` / 效期 ${m.expiry}` : ''}
+                          {getEffectiveExpiry(m) ? ` / 效期 ${getEffectiveExpiry(m)}` : ''}
                         </Text>
                       </View>
                     </View>

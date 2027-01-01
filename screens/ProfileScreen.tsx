@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
-import { Pressable, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Alert, Image, Pressable, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import type { Snapshot } from '../src/accountSync';
+import * as ImagePicker from 'expo-image-picker';
 import { APP_THEMES, AppTheme, Product, ThemeMode } from '../theme';
 
 type AppProduct = Product & { useCount?: number };
@@ -28,6 +30,13 @@ type Props = {
   googleDisabled?: boolean;
   onGoogleLogin?: () => void;
   onSyncBackend: (path: '/api/sync' | '/api/test-notify') => void;
+  cloudStatus: string;
+  onReloadCloud: () => void;
+  onExportPreviousBackup: () => void;
+  onLogout: () => void;
+  avatarUri: string | null;
+  onAvatarChange: (uri: string | null) => void;
+  accountBackup: Snapshot;
   onShowOnboarding: () => void;
   products: AppProduct[];
   usageLogs: Record<string, string[]>;
@@ -36,7 +45,6 @@ type Props = {
   finishedCount: number;
   unlockedCount: number;
   lv: number;
-  lvTitle: string;
   themeMode?: ThemeMode;
   T?: AppTheme;
   onChangeTheme?: (mode: ThemeMode) => void;
@@ -50,38 +58,75 @@ export const ProfileScreen: React.FC<Props> = ({
   wifiStatusText,
   onUpdateBoxWifi,
   auth,
-  setAuth,
-  onLogin,
   googleDisabled,
   onGoogleLogin,
   onSyncBackend,
+  cloudStatus, onReloadCloud, onExportPreviousBackup, onLogout, avatarUri, onAvatarChange, accountBackup,
   onShowOnboarding,
   products,
-  usageLogs,
-  collections,
-  categories,
   finishedCount,
   unlockedCount,
   lv,
-  lvTitle,
   themeMode = 'warm',
   T = APP_THEMES.warm,
   onChangeTheme,
 }) => {
   const [showWifiPass, setShowWifiPass] = useState(false);
+  // Avatar is private account data. It is never sent to the community API
+  // or uploaded to a publicly accessible Cloudinary URL.
+  const account = auth.logged ? auth.email.trim().toLowerCase() : '';
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const operation = useRef(0);
+  const currentKey = useRef(account);
+  currentKey.current = account;
+  useEffect(()=>{setAvatarBusy(false);operation.current++;return ()=>{operation.current++;};},[account]);
+  const chooseAvatar = async () => {
+    if (!account || avatarBusy) return;
+    const key=account, version=++operation.current;
+    const isCurrent=()=>currentKey.current===key && version===operation.current;
+    setAvatarBusy(true);
+    try {
+      const permission=await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if(!isCurrent()) return;
+      if(!permission.granted) return Alert.alert('需要相簿權限','請允許相簿存取。');
+      const result=await ImagePicker.launchImageLibraryAsync({allowsEditing:true,aspect:[1,1],quality:0.3,base64:true});
+      if(result.canceled || !isCurrent()) return;
+      const base64=result.assets?.[0]?.base64;
+      if(!base64 || base64.length>1000000) return Alert.alert('無法儲存頭貼','請選擇較小的照片或裁切後重試。');
+      onAvatarChange('data:image/jpeg;base64,'+base64);
+    } catch {if(isCurrent()) Alert.alert('頭貼更換失敗','請稍後再試。');}
+    finally {if(isCurrent()) setAvatarBusy(false);}
+  };
+  const editAvatar=()=>{
+    if(!account) return Alert.alert('請先登入','登入帳號後即可設定個人頭貼。');
+    if(avatarBusy) return;
+    if(!avatarUri) {void chooseAvatar();return;}
+    Alert.alert('個人頭貼','頭貼與帳號同步，不會顯示在匿名社群。',[
+      {text:'從相簿更換',onPress:()=>{void chooseAvatar();}},
+      {text:'移除頭貼',style:'destructive',onPress:()=>onAvatarChange(null)},
+      {text:'取消',style:'cancel'},
+    ]);
+  };
 
   return (
     <View style={[s.pageWrap, s.profileCanvas, { backgroundColor: T.bg }]}>
       <View style={[s.profileCard, { backgroundColor: T.surface, borderColor: T.border }]}>
-        <View style={[s.profileAvatar, { borderColor: T.border, backgroundColor: T.inputBg }]}>
-          <Ionicons name={auth.logged ? 'person' : 'person-outline'} size={42} color={T.text} />
-        </View>
+        <Pressable accessibilityRole="button" accessibilityLabel="設定個人頭貼"
+          disabled={avatarBusy} onPress={editAvatar}
+          style={[s.profileAvatar, { borderColor: T.border, backgroundColor: T.inputBg }, avatarBusy && { opacity: 0.6 }]}>
+          {avatarUri ? <Image source={{ uri: avatarUri }} style={s.avatarImage} /> :
+            <Ionicons name={auth.logged ? 'person' : 'person-outline'} size={42} color={T.text} />}
+          {auth.logged && <View style={[s.avatarEdit, { backgroundColor: T.surface, borderColor: T.border }]}>
+            <Ionicons name="camera-outline" size={15} color={T.text} />
+          </View>}
+        </Pressable>
         <Text style={[s.profileHeading, { color: T.text }]}>
-          {auth.logged ? (auth.name || auth.email || '我的帳號') : '登入帳號，解鎖你的專屬小兔'}
+          {auth.logged ? (auth.name || auth.email || '我的帳號') : '登入你的 NOVERDUE 帳號'}
         </Text>
         {auth.logged ? (
           <>
-            <Text style={[s.profileHint, { color: T.sub }]}>{auth.email} · Lv.{lv} {lvTitle}</Text>
+            <Text style={[s.profileHint, { color: T.sub, marginBottom: 6 }]}>{auth.email}</Text>
+            <Text style={[s.levelLabel, { color: T.text }]}>LEVEL {lv}</Text>
             <View style={s.profileStats}>
               {([[products.length, '單品'], [finishedCount, '空瓶'], [unlockedCount, '徽章']] as [number, string][]).map(([n, label]) => (
                 <View key={label} style={{ alignItems: 'center', flex: 1 }}>
@@ -102,30 +147,7 @@ export const ProfileScreen: React.FC<Props> = ({
               <Ionicons name="logo-google" size={24} color="#DB4437" />
               <Text style={[s.profileGoogleText, { color: T.text }]}>使用 Google 帳號登入</Text>
             </Pressable>
-            <View style={s.profileDivider}>
-              <View style={[s.profileDividerLine, { backgroundColor: T.border }]} />
-              <Text style={[s.sub, { color: T.sub }]}>或使用信箱登入</Text>
-              <View style={[s.profileDividerLine, { backgroundColor: T.border }]} />
-            </View>
-            {auth.isReg && (
-              <TextInput value={auth.name} onChangeText={(v) => setAuth((a) => ({ ...a, name: v }))}
-                placeholder="顯示暱稱" placeholderTextColor={T.sub}
-                style={[s.input, s.profileInput, { backgroundColor: T.inputBg, color: T.text, borderColor: T.border }]} />
-            )}
-            <TextInput value={auth.email} onChangeText={(v) => setAuth((a) => ({ ...a, email: v }))}
-              placeholder="輸入電子信箱 (Email)" placeholderTextColor={T.sub}
-              keyboardType="email-address" autoCapitalize="none" autoComplete="email"
-              style={[s.input, s.profileInput, { backgroundColor: T.inputBg, color: T.text, borderColor: T.border }]} />
-            <TextInput value={auth.pass} onChangeText={(v) => setAuth((a) => ({ ...a, pass: v }))}
-              placeholder="輸入密碼 (至少 4 碼)" placeholderTextColor={T.sub}
-              secureTextEntry autoCapitalize="none"
-              style={[s.input, s.profileInput, { backgroundColor: T.inputBg, color: T.text, borderColor: T.border }]} />
-            <Pressable onPress={() => onLogin()} style={[s.primaryBtn, s.profileLoginBtn, { backgroundColor: T.btnBg }]}>
-              <Text style={[s.primaryBtnTxt, { color: T.btnText }]}>{auth.isReg ? '註冊並登入帳號' : '登入／註冊帳號'}</Text>
-            </Pressable>
-            <Pressable onPress={() => setAuth((a) => ({ ...a, isReg: !a.isReg }))} style={{ paddingVertical: 12, alignItems: 'center' }}>
-              <Text style={[s.sub, { color: T.link }]}>{auth.isReg ? '已經有帳號了？立即登入' : '還沒有帳號嗎？註冊新帳號'}</Text>
-            </Pressable>
+            <Text style={[s.profileHint, {color:T.sub,marginTop:10}]}>帳號資料僅透過 Google 身分驗證同步。</Text>
           </>
         )}
       </View>
@@ -214,54 +236,34 @@ export const ProfileScreen: React.FC<Props> = ({
       {auth.logged && (
         <View style={[s.profileCard, s.profileSettingsCard, { backgroundColor: T.surface, borderColor: T.border }]}>
           <View style={{ paddingHorizontal: 16 }}>
+            <Text style={[s.sub,{color:T.sub, paddingVertical:12}]}>{cloudStatus}</Text>
             {(
               [
-                ['立即同步化妝櫃至雲端', () => onSyncBackend('/api/sync')],
+                ['立即同步帳號資料', () => onSyncBackend('/api/sync')],
+                ['重新讀取雲端（先備份本機）', onReloadCloud],
+                ['匯出上次本機舊版本備份',onExportPreviousBackup],
                 ['發送 30 天到期提醒測試信', () => onSyncBackend('/api/test-notify')],
-                [
-                  '匯出備份 JSON',
-                  () =>
-                    Share.share({
-                      message: JSON.stringify({
-                        email: auth.email,
-                        products,
-                        usageLogs,
-                        collections,
-                        categories,
-                      }),
-                    }),
-                ],
+                ['匯出備份 JSON', () => Alert.alert('匯出私人備份','包含商品、心得、拿取紀錄、徽章及頭貼。請勿公開分享。',[
+                  {text:'取消',style:'cancel'},
+                  {text:'匯出',onPress:()=>{void Share.share({message:JSON.stringify({email:auth.email,...accountBackup})});}}
+                ])],
                 ['重新觀看新手引導', onShowOnboarding],
-                [
-                  `設定後端伺服器 IP（目前 ${auth.api}）`,
-                  () => setAuth((a) => ({ ...a, showApi: !a.showApi })),
-                ],
               ] as [string, () => void][]
-            ).map(([label, action], i) => (
+            ).map(([label, action]) => (
               <Pressable
                 key={label}
                 style={[s.aiRow, { borderBottomColor: T.border }]}
                 onPress={action}
               >
-                <Text style={[i === 4 ? s.sub : s.txt, { flex: 1, color: i === 4 ? T.sub : T.text }]}>
+                <Text style={[s.txt, { flex: 1, color: T.text }]}>
                   {label}
                 </Text>
                 <Ionicons name="chevron-forward" size={16} color={T.sub} />
               </Pressable>
             ))}
-            {auth.showApi && (
-              <TextInput
-                value={auth.api}
-                onChangeText={(v) => setAuth((a) => ({ ...a, api: v }))}
-                placeholder="https://noverdue-api.onrender.com"
-                placeholderTextColor={T.sub}
-                autoCapitalize="none"
-                style={[s.input, { marginTop: 10, backgroundColor: T.inputBg, color: T.text }]}
-              />
-            )}
             <Pressable
               style={[s.aiRow, { borderBottomWidth: 0 }]}
-              onPress={() => setAuth((a) => ({ ...a, logged: false }))}
+              onPress={onLogout}
             >
               <Text style={[s.logoutTxt, { color: T.heart }]}>登出帳號</Text>
             </Pressable>
@@ -276,6 +278,9 @@ const s = StyleSheet.create({
   profileCanvas: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 22 },
   profileCard: { borderRadius: 22, borderWidth: 1, paddingHorizontal: 20, paddingVertical: 25, marginBottom: 18 },
   profileAvatar: { width: 92, height: 92, borderRadius: 46, borderWidth: 1, alignSelf: 'center', alignItems: 'center', justifyContent: 'center', marginBottom: 18 },
+  avatarImage: { width: '100%', height: '100%', borderRadius: 46 },
+  avatarEdit: { position: 'absolute', bottom: 0, right: 0, width: 29, height: 29, borderRadius: 15, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  levelLabel: { fontSize: 16, fontWeight: '700', textAlign: 'center', marginBottom: 18 },
   profileHeading: { fontSize: 19, fontWeight: '700', textAlign: 'center', marginBottom: 20 },
   profileHint: { fontSize: 13, textAlign: 'center', marginBottom: 14 },
   profileStats: { flexDirection: 'row', marginBottom: 8 },

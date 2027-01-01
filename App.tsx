@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  ActivityIndicator,
   Image,
+  Keyboard,
   KeyboardAvoidingView,
   PanResponder,
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StatusBar,
   StyleSheet,
   Text,
@@ -32,7 +35,6 @@ import {
   COMMUNITY_API_URL,
   CommunityPost,
   DEFAULT_CATEGORIES,
-  getDaysLeft,
   getTodayStr,
   HEISEI,
   Product,
@@ -50,16 +52,27 @@ import {
 import { OnboardingModal } from './components/OnboardingModal';
 
 import { DashboardScreen } from './screens/DashboardScreen';
+import { FloatingOmikuji } from './components/FloatingOmikuji';
 import { ProductsScreen } from './screens/ProductsScreen';
-import { BadgeItem, StatsScreen } from './screens/StatsScreen';
+import { StatsScreen } from './screens/StatsScreen';
+import { getBadgeProgress, applyBadgeHistory, mergeBadgeUnlocks, badgeHistoryKey, parseBadgeHistory } from './src/badgeCatalog';
+import { DATA_API, accountRequest, CloudError, normalizeState, localSnapshot, readLocalSync, hydrateAccount, snapshotKey, avatarOf, type Snapshot, type CloudData, type AccountState } from './src/accountSync';
+import { useBadgeHistory } from './hooks/useBadgeHistory';
 import { RecordsScreen } from './screens/RecordsScreen';
 import { ProfileScreen } from './screens/ProfileScreen';
 import { FavoritesScreen } from './screens/FavoritesScreen';
 import LoadingScreen from './components/LoadingScreen';
 import { formatPrice, normalizePrice, parsePriceInput } from './src/pricing';
+import {
+  calculateEffectiveExpiry, getEffectiveExpiry, getOpenedExpiry, getProductDaysLeft,
+  hasCompleteExpiry, isProductExpiring, isValidDate, parsePaoMonths, productStatusLabel,
+  taipeiToday, validateExpiry, withEffectiveExpiry,
+} from './src/productExpiry';
+import type { ProductTab } from './src/productExpiry';
 
 type AppProduct = Product & { useCount?: number };
 type ModalType = 'none' | 'productForm' | 'addCat' | 'expiry';
+const avatarStorageKey = (email:string) => 'NOVERDUE_PROFILE_AVATAR_' + (email || 'GUEST');
 
 // ================= Firebase 智慧收納盒設定 =================
 const LAST_SYNCED_CYCLES_KEY = 'NOVERDUE_BOX_SYNCED_CYCLES_V1';
@@ -90,7 +103,7 @@ const normalizeZone = (zoneStr?: string): string => {
   const num = parseInt(s.replace(/\D/g, ''), 10);
   return num >= 1 && num <= 20 ? `${num}區` : '無';
 };
-const isProductExpired = (p: AppProduct) => (p.expiry ? getDaysLeft(p.expiry) < 0 : false);
+const isProductExpired = (p: AppProduct) => getProductDaysLeft(p) < 0;
 
 const pruneUsageLogs = (logs: Record<string, string[]>) => {
   const cutoff = new Date();
@@ -109,9 +122,12 @@ const blankProduct = (cat = '口紅'): Omit<AppProduct, 'id' | 'createdAt'> => (
   category: cat,
   zone: '1區',
   expiry: '',
+  unopenedExpiry: '',
+  paoMonths: null,
+  openedAt: '',
   photo: '',
   notes: '',
-  status: 'using',
+  status: 'unopened',
   collections: ['日常必備'],
   liked: false,
   useCount: 0,
@@ -210,7 +226,7 @@ export default function App() {
     AsyncStorage.setItem('app_theme_mode', nextMode).catch(() => {});
   };
 
-  const [isLoaded, setIsLoaded] = useState(false);
+  const [loadedStorageKey, setLoadedStorageKey] = useState<string | null>(null);
   const [products, setProducts] = useState<AppProduct[]>([]);
   const [usageLogs, setUsageLogs] = useState<Record<string, string[]>>({});
   const [categories, setCategories] = useState<string[]>(DEFAULT_CATEGORIES);
@@ -219,7 +235,7 @@ export default function App() {
   const [showProfileWifi, setShowProfileWifi] = useState(false);
   const [sub, setSub] = useState<{
     home: 'community' | 'recommend';
-    prod: 'all' | 'finished' | 'expiring' | 'collections';
+    prod: ProductTab;
     rec: 'mine' | 'badges' | 'charts';
   }>({ home: 'community', prod: 'all', rec: 'mine' });
 
@@ -229,6 +245,7 @@ export default function App() {
   const [hasSeenOnboarding, setHasSeenOnboarding] = useState(false);
   const [form, setForm] = useState(blankProduct());
   const [priceInput, setPriceInput] = useState('');
+  const [paoInput, setPaoInput] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [newCol, setNewCol] = useState('');
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -244,6 +261,7 @@ export default function App() {
 
   // 日曆選擇器狀態
   const [showDatePicker, setShowDatePicker] = useState(false);
+  const [dateTarget, setDateTarget] = useState<'unopenedExpiry' | 'openedAt'>('unopenedExpiry');
   const [calMode, setCalMode] = useState<'day' | 'year' | 'month'>('day');
   const [calCursor, setCalCursor] = useState(() => {
     const now = new Date();
@@ -268,11 +286,11 @@ export default function App() {
     return cells;
   }, [calCursor]);
 
-  const openDatePicker = () => {
-    const base =
-      form.expiry && /^\d{4}-\d{2}-\d{2}$/.test(form.expiry)
-        ? new Date(`${form.expiry}T00:00:00`)
-        : new Date();
+  const openDatePicker = (field: 'unopenedExpiry' | 'openedAt') => {
+    Keyboard.dismiss();
+    const selected = form[field];
+    const base = isValidDate(selected) ? new Date(selected + 'T00:00:00') : new Date();
+    setDateTarget(field);
     setCalCursor({ year: base.getFullYear(), month: base.getMonth() });
     setCalMode('day');
     setShowDatePicker(true);
@@ -306,7 +324,7 @@ export default function App() {
     name: '',
     email: '',
     pass: '',
-    api: 'https://noverdue-api.onrender.com',
+    api: DATA_API,
     showApi: false,
   });
 
@@ -324,55 +342,54 @@ export default function App() {
     }
   }, [googleRes]);
 
+  const [sessionToken, setSessionToken] = useState<string|null>(null);
+  const [cloudStatus, setCloudStatus] = useState('訪客模式');
+  const [reloadBusy,setReloadBusy]=useState(false);
+  const reloading=useRef(false);
+  const [cloudBadgeIds, setCloudBadgeIds] = useState<string[]>([]);
+  const [avatar, setAvatar] = useState<string|null>(null);
+  const loginBusy = useRef(false);
   const fetchGoogleUserInfo = async (token: string) => {
+    if(loginBusy.current) return;
+    loginBusy.current=true;
     try {
-      const res = await fetch('https://noverdue-render-api.onrender.com/api/auth/google', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+      // Preserve the teammate's separate Google login service.
+      const res=await fetch('https://noverdue-render-api.onrender.com/api/auth/google',{
+        method:'POST',headers:{Authorization:'Bearer '+token},
       });
-      const data = await res.json();
-      if (data.success) {
-        setProducts([]);
-        setAuth(a => ({
-          ...a,
-          logged: true,
-          email: data.user.email,
-          name: data.user.name || data.user.email.split('@')[0],
-        }));
-        loadFromBackend(data.user.email);
-      }
-    } catch {
-      Alert.alert('登入失敗', '無法取得 Google 帳號資料，請稍後再試');
-    }
+      const data=await res.json();
+      if(!res.ok||!data.success||typeof data.user?.email!=='string') throw new Error('Google 登入服務未完成驗證');
+      const session=await accountRequest<{success:true;sessionToken:string;user:{email:string;name:string}}>('/api/auth/session',token,{});
+      if(!session.sessionToken || session.user.email.toLowerCase()!==data.user.email.trim().toLowerCase()) throw new Error('兩個後端驗證的帳號不一致');
+      setLoadedStorageKey(null);
+      setSessionToken(session.sessionToken);
+      setAuth(a=>({...a,logged:true,email:session.user.email,name:data.user.name||session.user.name,pass:'',api:DATA_API}));
+    } catch(error) {
+      Alert.alert('登入失敗',error instanceof Error?error.message:'無法取得 Google 帳號資料，請稍後再試');
+    } finally {loginBusy.current=false;}
   };
 
-  const loadFromBackend = async (targetEmail: string) => {
-    try {
-      const res = await fetch(
-        `${auth.api.replace(/\/$/, '')}/api/data?email=${encodeURIComponent(targetEmail.trim())}`
-      );
-      const d = await res.json();
-      if (d.success && Array.isArray(d.products)) {
-        setProducts(d.products);
-      }
-    } catch {
-      // 若後端尚未開通讀取 API，則靜默使用該帳號的本機快取
-    }
-  };
-
-  const lastAccount = useRef('');
-  useEffect(() => {
-    const account = auth.logged ? auth.email.trim().toLowerCase() : '';
-    if (lastAccount.current && lastAccount.current !== account) setProducts([]);
-    lastAccount.current = account;
-  }, [auth.logged, auth.email]);
   const storageKey = auth.logged && auth.email ? `NOVERDUE_DATA_${auth.email.trim().toLowerCase()}` : 'NOVERDUE_DATA_GUEST';
+  const isLoaded = loadedStorageKey === storageKey;
+  const accountDataQueue = useRef<Promise<void>>(Promise.resolve());
+  const cloudQueue = useRef<Promise<void>>(Promise.resolve());
+  const queuedCloudRequests=useRef(0);
+  const syncMeta = useRef<{key:string;revision:number|null;ack:string|null;conflict:boolean; cacheBlocked?:boolean}>({key:'',revision:null,ack:null,conflict:false});
+  const activeAccount = useRef({ key: storageKey, ready: isLoaded, token:sessionToken });
+  activeAccount.current = { key: storageKey, ready: isLoaded && !reloadBusy, token:sessionToken };
+  // Async community/product actions from one account must not mutate another.
+  const accountStillActive=()=>activeAccount.current.key===storageKey && activeAccount.current.ready && activeAccount.current.token===sessionToken;
+  const scopedLiked:React.Dispatch<React.SetStateAction<string[]>>=value=>{
+    if(accountStillActive()) setLikedPostIds(prev=>accountStillActive()?(typeof value==='function'?value(prev):value):prev);
+  };
+  const scopedMyPosts:React.Dispatch<React.SetStateAction<string[]>>=value=>{
+    if(accountStillActive()) setMyPostIds(prev=>accountStillActive()?(typeof value==='function'?value(prev):value):prev);
+  };
   const [wifiForm, setWifiForm] = useState({ ssid: '', password: '' });
   const [wifiUpdating, setWifiUpdating] = useState(false);
   const [wifiStatusText, setWifiStatusText] = useState('輸入 2.4GHz Wi-Fi 帳密以遠端切換收納盒網路');
 
   const checked = lastCheckInDate === getTodayStr();
-  const todayStr = getTodayStr();
 
   // 左右滑動切換子分頁手勢
   const tabRef = useRef(tab);
@@ -395,7 +412,7 @@ export default function App() {
             return { ...prev, home: list[Math.max(0, Math.min(list.length - 1, list.indexOf(prev.home) + dir))] };
           }
           if (cur === 'products') {
-            const list: ('all' | 'finished' | 'expiring' | 'collections')[] = ['all', 'finished', 'expiring', 'collections'];
+            const list: ProductTab[] = ['all', 'unopened', 'using', 'finished', 'expiring', 'collections'];
             return { ...prev, prod: list[Math.max(0, Math.min(list.length - 1, list.indexOf(prev.prod) + dir))] };
           }
           if (cur === 'records') {
@@ -408,86 +425,94 @@ export default function App() {
     })
   ).current;
 
-  // 讀取本機資料
+  // Load the local account cache and the authenticated cloud snapshot once.
+  const applySnapshot = (snapshot: Snapshot) => {
+    const d=snapshot.accountState;
+    setProducts(snapshot.products);
+    setUsageLogs(pruneUsageLogs(d.usageLogs));
+    setCollections(d.collections); setCategories(d.categories);
+    setBonus(d.bonus); setLastCheckInDate(d.lastCheckInDate); setStreak(d.streak);
+    setLikedPostIds(d.likedPostIds); setMyPostIds(d.myPostIds); setUsedExpKeys(d.usedExpKeys);
+    setHasSeenOnboarding(d.hasSeenOnboarding);
+    setCloudBadgeIds(d.badgeIds); setAvatar(d.avatar);
+  };
   useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    const email = auth.logged ? auth.email.trim().toLowerCase() : '';
+    const token = sessionToken;
+    syncMeta.current={key:storageKey,revision:null,ack:null,conflict:false};
+    setCloudStatus(email?'正在讀取雲端資料…':'訪客模式');
     (async () => {
+      let raw: Record<string,unknown> = {};
+      let rawText: string|null=null;
+      let cachedAvatar: string|null=null;
+      let localBadges: string[]=[];
+      let cacheReadable=true;
       try {
-        const raw = await AsyncStorage.getItem('NOVERDUE_DATA_GUEST');
-        if (!raw) return setShowOnboarding(true);
-        const d = JSON.parse(raw);
-        if (Array.isArray(d.products)) setProducts(d.products);
-        if (d.usageLogs && typeof d.usageLogs === 'object') setUsageLogs(pruneUsageLogs(d.usageLogs));
-        if (Array.isArray(d.collections)) setCollections(d.collections);
-        if (Array.isArray(d.categories) && d.categories.length) setCategories(d.categories);
-        if (typeof d.bonus === 'number') setBonus(d.bonus);
-        if (typeof d.lastCheckInDate === 'string') setLastCheckInDate(d.lastCheckInDate);
-        if (typeof d.streak === 'number') setStreak(d.streak);
-        if (Array.isArray(d.likedPostIds)) setLikedPostIds(d.likedPostIds);
-        if (Array.isArray(d.myPostIds)) setMyPostIds(d.myPostIds);
-        if (Array.isArray(d.usedExpKeys)) setUsedExpKeys(d.usedExpKeys);
-        if (d.hasSeenOnboarding) setHasSeenOnboarding(true);
-        else setShowOnboarding(true);
-      } catch {
-        setShowOnboarding(true);
-      } finally {
-        setIsLoaded(true);
+        await accountDataQueue.current;
+        const cache = await AsyncStorage.multiGet([storageKey,badgeHistoryKey(storageKey),avatarStorageKey(email)]);
+        rawText=cache[0][1];
+        if(rawText){const parsed=JSON.parse(rawText);if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) throw new Error('快取格式錯誤'); raw=parsed;}
+        localBadges=parseBadgeHistory(cache[1][1]);
+        cachedAvatar=avatarOf(cache[2][1]);
+      } catch(error){cacheReadable=false; console.warn('[Account cache read]',error);}
+      const local=localSnapshot(raw,cachedAvatar,localBadges);
+      const meta=readLocalSync(raw);
+      let cloud:CloudData|null=null;
+      if(email && token){
+        try {cloud=await accountRequest<CloudData>('/api/data',token,undefined,controller.signal);}
+        catch(error){console.warn('[Cloud read]',error instanceof Error?error.message:'failed');}
       }
-    })();
-  }, []);
-
-  // 儲存本機資料
-  useEffect(() => {
-    if (!isLoaded) return;
-    AsyncStorage.setItem(
-      storageKey,
-      JSON.stringify({
-        products,
-        usageLogs,
-        collections,
-        categories,
-        bonus,
-        lastCheckInDate,
-        streak,
-        likedPostIds,
-        myPostIds,
-        usedExpKeys,
-        hasSeenOnboarding,
-      })
-    ).catch(() => {});
-  }, [
-    isLoaded,
-    storageKey,
-    products,
-    usageLogs,
-    collections,
-    categories,
-    bonus,
-    lastCheckInDate,
-    streak,
-    likedPostIds,
-    myPostIds,
-    usedExpKeys,
-    hasSeenOnboarding,
-  ]);
+      if(!active) return;
+      const result=hydrateAccount(local,meta,cloud);
+      // Before the first migration, preserve the legacy cache byte-for-byte.
+      if(email && cloud && cloud.accountState===null && rawText && meta.revision===null){
+        try {
+          const backupKey=storageKey+'_PRE_V3_BACKUP';
+          if(await AsyncStorage.getItem(backupKey)===null) await AsyncStorage.setItem(backupKey,rawText);
+        } catch {cacheReadable=false;}
+      }
+      if(!active) return;
+      syncMeta.current={key:storageKey,revision:result.revision,ack:result.ack,conflict:result.conflict||!cacheReadable,cacheBlocked:!cacheReadable};
+      setDetailId(null);setReviewTarget(null);setModal('none');setShowFavorites(false);
+      applySnapshot(result.snapshot);
+      setShowOnboarding(!email && !result.snapshot.accountState.hasSeenOnboarding);
+      setCloudStatus(!email?'訪客模式':!cacheReadable?'本機資料讀取失敗，已暫停同步':result.conflict?'同步衝突：已保留本機資料':result.offline?'離線：資料保留在本機':'已讀取雲端資料');
+      setLoadedStorageKey(storageKey);
+    })().catch(error=>{
+      if(!active) return;
+      console.warn('[Account load]',error);
+      syncMeta.current={key:storageKey,revision:null,ack:null,conflict:true,cacheBlocked:true};
+      setCloudStatus('讀取失敗，已停止同步，請重新登入');
+      // A failed read is not permission to use another account's in-memory data.
+      applySnapshot(localSnapshot({},null,[]));
+      setLoadedStorageKey(storageKey);
+    });
+    return ()=>{active=false;controller.abort();};
+  }, [storageKey, sessionToken]);
 
   const productsRef = useRef(products);
   const usedExpKeysRef = useRef(usedExpKeys);
-  const authRef = useRef(auth);
   useEffect(() => { productsRef.current = products; }, [products]);
   useEffect(() => { usedExpKeysRef.current = usedExpKeys; }, [usedExpKeys]);
-  useEffect(() => { authRef.current = auth; }, [auth]);
 
   // Firebase Realtime Database 智慧收納盒即時監聽
   useEffect(() => {
     if (!isLoaded) return;
+    const accountKey = storageKey;
+    let subscribed = true;
+    const stillActive = () => subscribed && activeAccount.current.ready && activeAccount.current.key === accountKey && activeAccount.current.token === sessionToken;
     const boxRef = ref(rtdb, '/');
     const unsubscribe = onValue(
       boxRef,
       async (snapshot) => {
+        if (!stillActive()) return;
         const rawData = snapshot.val();
         if (!rawData || typeof rawData !== 'object') return;
         const zonesSource = rawData.cabinet || rawData.zones || rawData.box || rawData;
         const rawSynced = await AsyncStorage.getItem(LAST_SYNCED_CYCLES_KEY);
+        if (!stillActive()) return;
         const syncedMap: Record<string, boolean | number> = rawSynced ? JSON.parse(rawSynced) : {};
         let syncedMapChanged = false;
         const pendingUpdates: { productId: string; diff: number; zoneKey: string }[] = [];
@@ -548,6 +573,7 @@ export default function App() {
           await AsyncStorage.setItem(LAST_SYNCED_CYCLES_KEY, JSON.stringify(syncedMap));
         }
 
+        if (!stillActive()) return;
         if (pendingUpdates.length > 0) {
           const today = getTodayStr();
           setUsageLogs((prev) => {
@@ -558,35 +584,24 @@ export default function App() {
             return pruneUsageLogs({ ...prev, [today]: list });
           });
 
-          setProducts((prev) => {
-            const next = prev.map((p) => {
-              const hit = pendingUpdates.find((u) => u.productId === p.id);
-              if (!hit) return p;
-              const nextCount = (p.useCount || 0) + hit.diff;
-              const expKey = `use_${p.id}_${today}`;
-              if (!usedExpKeysRef.current.includes(expKey)) {
-                setUsedExpKeys((keys) => (keys.includes(expKey) ? keys : [...keys, expKey]));
-                setBonus((b) => b + 5);
-              }
-              showToast(`📦 ${hit.zoneKey}「${p.name}」自動計次（累計 ${nextCount} 次）`);
-              return { ...p, useCount: nextCount };
-            });
-
-            if (authRef.current.logged) {
-              fetch(`${authRef.current.api.replace(/\/$/, '')}/api/sync`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email: authRef.current.email.trim(), products: next }),
-              }).catch(() => {});
-            }
-            return next;
-          });
+          const keys = pendingUpdates.map(u => `use_${u.productId}_${today}`);
+          const newKeys = [...new Set(keys)].filter(k=>!usedExpKeysRef.current.includes(k));
+          if(newKeys.length){
+            usedExpKeysRef.current=[...usedExpKeysRef.current,...newKeys];
+            setUsedExpKeys(prev=>[...new Set([...prev,...newKeys])]);
+            setBonus(b=>b+5*newKeys.length);
+          }
+          setProducts(prev=>prev.map(p=>{
+            const hit=pendingUpdates.find(u=>u.productId===p.id);
+            return hit?{...p,useCount:(p.useCount||0)+hit.diff}:p;
+          }));
+          showToast('收納盒拿取紀錄已更新');
         }
       },
       (error) => console.error('[Firebase RTDB 監聽錯誤]:', error)
     );
-    return () => unsubscribe();
-  }, [isLoaded]);
+    return () => { subscribed = false; unsubscribe(); };
+  }, [isLoaded, storageKey, sessionToken]);
 
   // 監聽 ESP32 遠端換網觸發狀態
   useEffect(() => {
@@ -642,62 +657,45 @@ export default function App() {
       fetchCommunityPosts();
     }
   }, [tab, sub.home, sub.rec]);
-  const syncBackend = async (
-    path: '/api/sync' | '/api/test-notify',
-    targetEmail = auth.email,
-    list = products,
-    silent = false
-  ) => {
-    try {
-      const r = await fetch(`${auth.api.replace(/\/$/, '')}${path}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: targetEmail.trim(), products: list }),
-      });
-      const d = await r.json();
-      if (!silent) Alert.alert(d.success ? '完成' : '提示', d.message || '雲端同步完成');
-    } catch {
-      if (!silent) Alert.alert('已登入本機模式', '若需自動寄信提醒，請確認電腦後端已啟動並設定正確 IP。');
-    }
-  };
-
-  const handleLogin = (provider?: string) => {
-    if (provider) return Alert.alert('請使用 Google 登入', '其他第三方登入尚未串接正式驗證。');
-    const mail = auth.email.trim();
-    if (!provider && (!mail.includes('@') || auth.pass.length < 4)) {
-      return Alert.alert('帳號或密碼格式錯誤', '請輸入有效 Email 與至少 4 碼密碼');
-    }
-    setProducts([]);
-    setAuth((a) => ({ ...a, logged: true, email: mail, name: a.name.trim() || mail.split('@')[0] }));
-    loadFromBackend(mail);
-  };
-
+  // Local email/password form was not a real authentication mechanism.
+  const handleLogin = () => Alert.alert('請使用 Google 登入', '帳號雲端同步需要經過 Google 身分驗證。');
   const updateProductsWithSync = (updater: (prev: AppProduct[]) => AppProduct[]) => {
-    setProducts((prev) => {
-      const next = updater(prev);
-      if (auth.logged) syncBackend('/api/sync', auth.email, next, true);
-      return next;
-    });
+    if(accountStillActive()) setProducts(prev=>accountStillActive()?updater(prev).map(p=>withEffectiveExpiry(p)):prev);
   };
 
-  const openProductForm = (target?: AppProduct) => {
+  const openProductForm = (target?: AppProduct, markOpened = false) => {
     setEditingId(target ? target.id : null);
     const price = normalizePrice(target?.price);
     setPriceInput(price === null ? '' : String(price));
-    setForm(
-      target ? { ...target } : blankProduct(activeCat !== '全部' ? activeCat : categories[0] || '口紅')
-    );
+    const pao = parsePaoMonths(target?.paoMonths);
+    setPaoInput(pao === null ? '' : String(pao));
+    setShowDatePicker(false);
+    const next = target ? { ...target } : blankProduct(activeCat !== '全部' ? activeCat : categories[0] || '口紅');
+    setForm(markOpened ? { ...next, status: 'using', openedAt: taipeiToday() } : next);
     setModal('productForm');
+  };
+
+  const changeFormStatus = (status: 'unopened' | 'using') => {
+    if (form.status === status || form.status === 'finished') return;
+    const apply = () => setForm((prev) => ({
+      ...prev, status, openedAt: status === 'unopened' ? '' : prev.openedAt || '',
+    }));
+    if (status === 'unopened' && editingId && products.find((p) => p.id === editingId)?.status === 'using') {
+      Alert.alert('更正為未開封？', '僅在原本的開封狀態登記錯誤時使用。儲存後會清除原開封日期。', [
+        { text: '取消', style: 'cancel' }, { text: '確認更正', onPress: apply },
+      ]);
+    } else apply();
   };
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
 
   const uploadProductPhoto = async (uri: string): Promise<string> => {
     if (!uri || /^https:\/\//i.test(uri)) return uri;
 
+    if(!sessionToken) throw new Error('請重新登入 Google');
     const FileSystem = require('expo-file-system/legacy');
 
     const response = await FileSystem.uploadAsync(
-      `${auth.api.replace(/\/$/, '')}/api/images/upload`,
+      DATA_API + '/api/images/upload',
       uri,
       {
         fieldName: 'image',
@@ -705,6 +703,7 @@ export default function App() {
         uploadType: FileSystem.FileSystemUploadType.MULTIPART,
         mimeType: 'image/jpeg',
         parameters: {},
+        headers: { Authorization: 'Bearer ' + sessionToken },
       }
     );
 
@@ -733,13 +732,21 @@ export default function App() {
     if (uploadingPhoto) return;
     const price = parsePriceInput(priceInput);
     if (price === undefined) return Alert.alert('價格格式不正確', '請輸入非負的有效價格（最多兩位小數），或留空。');
-    let nextForm = { ...form, price };
+    const expiryForm = { ...form, paoMonths: parsePaoMonths(paoInput) };
+    // Old finished records may be retained as history without inventing dates.
+    const legacyFinished = !!editingId && form.status === 'finished' &&
+      !form.unopenedExpiry && !paoInput.trim() && !form.openedAt;
+    const error = legacyFinished ? null : validateExpiry(expiryForm);
+    if (error) return Alert.alert('請確認商品效期', error);
+    let nextForm = { ...(legacyFinished ? form : withEffectiveExpiry(expiryForm)), price };
     if (nextForm.photo && !/^https:\/\//i.test(nextForm.photo)) {
       if (!auth.logged) return Alert.alert('請先登入', '雲端圖片上傳需要先登入 Google 帳號。');
+      const photoAccount=storageKey;
       setUploadingPhoto(true);
       try { nextForm.photo = await uploadProductPhoto(nextForm.photo); }
       catch (error: any) { setUploadingPhoto(false); return Alert.alert('圖片未上傳', error.message || '請檢查網路及後端設定後重試，商品尚未儲存。'); }
       setUploadingPhoto(false);
+      if(activeAccount.current.key!==photoAccount || !accountStillActive()) return;
     }
     updateProductsWithSync((prev) =>
       editingId
@@ -788,34 +795,229 @@ export default function App() {
 
   const using = products.filter((p) => p.status === 'using');
   const finished = products.filter((p) => p.status === 'finished');
-  const pending = using.filter((p) => getDaysLeft(p.expiry) <= 30);
+  const pending = products.filter((p) => isProductExpiring(p)).sort((a, b) => getProductDaysLeft(a) - getProductDaysLeft(b));
+  const expiryPreviewForm = { ...form, paoMonths: parsePaoMonths(paoInput) };
+  const previewExpiry = calculateEffectiveExpiry(expiryPreviewForm);
+  const previewOpenedExpiry = getOpenedExpiry(expiryPreviewForm);
   const rated = products.filter((p) => typeof p.rating === 'number');
   const avg = rated.length
     ? (rated.reduce((sum, p) => sum + (p.rating || 0), 0) / rated.length).toFixed(1)
     : '0.0';
 
-  const badges: BadgeItem[] = useMemo(() => {
-    const countCat = (c: string) => products.filter((p) => p.category === c).length;
-    return [
-      { animal: 'cat' as const, name: '初入美妝', desc: '收藏第 1 件商品', value: products.length, target: 1, tone: 'pink' as const },
-      { animal: 'dog' as const, name: '底妝研究員', desc: '收藏 5 件底妝', value: countCat('粉底液'), target: 5, tone: 'melon' as const },
-      { animal: 'fox' as const, name: '唇彩控', desc: '收藏 5 件口紅', value: countCat('口紅'), target: 5, tone: 'pink' as const },
-      { animal: 'hamster' as const, name: '腮紅收藏家', desc: '收藏 5 件腮紅', value: countCat('腮紅'), target: 5, tone: 'yellow' as const },
-      { animal: 'owl' as const, name: '眼妝玩家', desc: '收藏 5 盤眼影', value: countCat('眼影盤'), target: 5, tone: 'lilac' as const },
-      { animal: 'bird' as const, name: '心得編輯', desc: '完成 5 筆評分心得', value: products.filter((p) => Number(p.rating) > 0 && String(p.review || '').trim()).length, target: 5, tone: 'sky' as const },
-      { animal: 'pig' as const, name: '整理達人', desc: '建立 3 個自訂分類', value: collections.filter((c) => c !== '全部').length, target: 3, tone: 'melon' as const },
-      { animal: 'crab' as const, name: '美妝典藏家', desc: '收藏總數達 30 件', value: products.length, target: 30, tone: 'yellow' as const },
-    ].map((b) => ({
-      ...b,
-      isUnlocked: b.value >= b.target,
-      progress: Math.min(100, Math.round((b.value / b.target) * 100)),
-    }));
-  }, [products, collections]);
+  const badgeProgress = useMemo(() => getBadgeProgress({
+    products, categories, defaultCategories: DEFAULT_CATEGORIES, usageLogs, myPostIds, likedPostIds,
+  }), [products, categories, usageLogs, myPostIds, likedPostIds]);
+  const eligibleBadgeIds = useMemo(() => badgeProgress.filter(b => b.isUnlocked).map(b => b.id), [badgeProgress]);
+  const badgeHistory = useBadgeHistory(storageKey, isLoaded, eligibleBadgeIds, cloudBadgeIds);
+  const badges = useMemo(() => applyBadgeHistory(badgeProgress, badgeHistory.ids), [badgeProgress, badgeHistory.ids]);
+
+  // Store one complete snapshot, after the matching badge history has loaded.
+  const snapshot = useMemo<Snapshot>(() => ({
+    products, accountState: normalizeState({
+      usageLogs, collections, categories, bonus, lastCheckInDate, streak, likedPostIds, myPostIds,
+      usedExpKeys, hasSeenOnboarding, badgeIds: badgeHistory.ids, avatar,
+    }),
+  }), [products, usageLogs, collections, categories, bonus, lastCheckInDate, streak, likedPostIds, myPostIds, usedExpKeys, hasSeenOnboarding, badgeHistory.ids, avatar]);
+  const latestSnapshot = useRef({key:storageKey,snapshot,ready:false,token:sessionToken});
+  latestSnapshot.current={key:storageKey,snapshot,ready:isLoaded && badgeHistory.ready,token:sessionToken};
+
+  const persistSnapshot = (key:string, value:Snapshot, revision:number|null, pending:boolean) => {
+    const {avatar:localAvatar,...fields}=value.accountState;
+    const email=key==='NOVERDUE_DATA_GUEST'?'':key.slice('NOVERDUE_DATA_'.length);
+    const payload=JSON.stringify({products:value.products,...fields,_sync:{revision,pending}});
+    const write=accountDataQueue.current.then(()=>AsyncStorage.multiSet([[key,payload],[avatarStorageKey(email),localAvatar||'']]));
+    accountDataQueue.current=write.catch(error=>console.warn('[Account cache write]',error));
+    return write;
+  };
+
+  // Serialize requests, including changes made while a previous request was in flight.
+  const flushCloud = (manual=false):Promise<boolean> => {
+    const key=storageKey;
+    const token=sessionToken;
+    const stillCurrent=()=>latestSnapshot.current.key===key && latestSnapshot.current.token===token && latestSnapshot.current.ready && !reloading.current;
+    if(!token || !auth.logged || !stillCurrent()) return Promise.resolve(false);
+    if(!manual && queuedCloudRequests.current>0) return Promise.resolve(false);
+    const run=async():Promise<boolean>=>{
+      if(!stillCurrent()) return false;
+      let base=syncMeta.current;
+      if(base.key!==key || base.conflict){
+        if(manual) setCloudStatus('同步已暫停，請備份後重新讀取雲端或重新登入');
+        return false;
+      }
+      if(base.revision===null){
+        if(!manual) return false;
+        try {
+          const cloud=await accountRequest<CloudData>('/api/data',token);
+          if(!stillCurrent()) return false;
+          if(cloud.products!==null || cloud.accountState!==null || cloud.revision!==0){
+            syncMeta.current={...base,conflict:true};
+            setCloudStatus('雲端已有資料且本機版本未知，請先備份再讀取雲端');
+            return false;
+          }
+          // Known empty, new account only. Never overwrite existing cloud records.
+          base={...base,revision:cloud.revision};
+          syncMeta.current=base;
+        } catch {if(stillCurrent())setCloudStatus('尚未取得雲端版本，請稍後重試');return false;}
+      }
+      const revision=base.revision;
+      if(revision===null) return false;
+      const sent=latestSnapshot.current.snapshot;
+      const signature=snapshotKey(sent);
+      if(base.ack===signature) {
+        if(!manual) return true;
+        try{
+          const cloud=await accountRequest<CloudData>('/api/data',token);
+          if(!stillCurrent()) return false;
+          if(cloud.revision!==base.revision){syncMeta.current={...base,conflict:true};setCloudStatus('雲端有更新版本，請重新讀取雲端');return false;}
+          setCloudStatus('已同步至雲端');return true;
+        }catch{if(stillCurrent())setCloudStatus('目前無法確認雲端版本，請稍後重試');return false;}
+      }
+      try {
+        // If local persistence failed, do not pretend this snapshot was saved offline.
+        await persistSnapshot(key,sent,revision,true);
+      } catch {if(stillCurrent()) setCloudStatus('本機儲存失敗，未送出同步');return false;}
+      if(!stillCurrent()) return false;
+      setCloudStatus('同步中…');
+      try {
+        const d=await accountRequest<{success:true;revision:number;accountState:AccountState}>('/api/sync',token,
+          {revision,products:sent.products,accountState:sent.accountState});
+        if(!stillCurrent()) return false;
+        if(d.revision!==revision+1) throw new Error('後端版本回應不正確');
+        syncMeta.current={key,revision:d.revision,ack:signature,conflict:false};
+        // The backend may preserve monotonic history already present on the server.
+        const remote=normalizeState(d.accountState);
+        setCloudBadgeIds(prev=>mergeBadgeUnlocks(prev,remote.badgeIds));
+        setUsedExpKeys(prev=>{const ids=[...new Set([...prev,...remote.usedExpKeys])];return ids.length===prev.length?prev:ids;});
+        setBonus(prev=>Math.max(prev,remote.bonus));
+        if(remote.hasSeenOnboarding) setHasSeenOnboarding(true);
+        const latest=latestSnapshot.current.snapshot;
+        const pending=snapshotKey(latest)!==signature;
+        await persistSnapshot(key,latest,d.revision,pending);
+        if(stillCurrent()) setCloudStatus(pending?'尚有變更，等待同步':'已同步至雲端');
+        return !pending;
+      } catch(error){
+        if(!stillCurrent()) return false;
+        if(error instanceof CloudError && error.status===409) {
+          syncMeta.current={...syncMeta.current,conflict:true};
+          setCloudStatus('同步衝突：本機資料已保留，未覆蓋雲端');
+        } else if(error instanceof CloudError && error.status===401){
+          syncMeta.current={...syncMeta.current,conflict:true};
+          setCloudStatus('登入已過期，本機資料已保留，請登出後重新登入');
+        } else {
+          setCloudStatus('同步未完成：資料已保留在本機');
+        }
+        return false;
+      }
+    };
+    queuedCloudRequests.current+=1;
+    const task=cloudQueue.current.then(run).finally(()=>{queuedCloudRequests.current-=1;});
+    cloudQueue.current=task.then(()=>{},()=>{});
+    return task;
+  };
+  useEffect(()=>{
+    if(!isLoaded || !badgeHistory.ready) return;
+    const base=syncMeta.current;
+    if(base.key!==storageKey || base.cacheBlocked) return;
+    const pending=!!sessionToken && base.ack!==snapshotKey(snapshot);
+    // Persist even when no network is available. Never write under another account's key.
+    void persistSnapshot(storageKey,snapshot,base.revision,pending).catch(()=>{if(accountStillActive()) setCloudStatus('本機儲存失敗，請勿清除 App 資料');});
+    if(!sessionToken || base.conflict || base.revision===null || !pending) return;
+    const timer=setTimeout(()=>{void flushCloud();},650);
+    return ()=>clearTimeout(timer);
+  },[snapshot,isLoaded,badgeHistory.ready,storageKey,sessionToken]);
+  useEffect(()=>{
+    if(!sessionToken || !isLoaded) return;
+    const timer=setInterval(()=>{
+      const base=syncMeta.current;
+      if(!base.conflict && base.revision!==null && latestSnapshot.current.ready && base.ack!==snapshotKey(latestSnapshot.current.snapshot)) void flushCloud();
+    },25000);
+    return ()=>clearInterval(timer);
+  },[sessionToken,isLoaded,storageKey]);
+
+  const reloadCloud = () => {
+    if(!auth.logged || !sessionToken) return;
+    Alert.alert('重新讀取雲端版本？','會先保存目前本機資料的備份；重新載入後改用雲端資料。未同步的本機修改不會自動合併。',[
+      {text:'取消',style:'cancel'},
+      {text:'備份並讀取',onPress:async()=>{
+        const key=storageKey, token=sessionToken;
+        if(reloading.current) return;
+        reloading.current=true;setReloadBusy(true);
+        const previous=syncMeta.current;
+        try {
+          await cloudQueue.current;
+          if(latestSnapshot.current.key!==key || latestSnapshot.current.token!==token) return;
+          const current=latestSnapshot.current.snapshot;
+          const backup=key+'_CONFLICT_BACKUP_'+Date.now();
+          if(previous.cacheBlocked){
+            const raw=await AsyncStorage.getItem(key);
+            const rawBadges=await AsyncStorage.getItem(badgeHistoryKey(key));
+            if(raw!==null) await AsyncStorage.setItem(backup+'_RAW',raw);
+            if(rawBadges!==null) await AsyncStorage.setItem(backup+'_BADGES_RAW',rawBadges);
+          }
+          const {avatar:backupAvatar,...fields}=current.accountState;
+          await AsyncStorage.multiSet([[backup,JSON.stringify({products:current.products,...fields})],[backup+'_AVATAR',backupAvatar||''],[key+'_LATEST_BACKUP',backup]]);
+          const cloud=await accountRequest<CloudData>('/api/data',token);
+          if(latestSnapshot.current.key!==key || latestSnapshot.current.token!==token) return;
+          const result=hydrateAccount(localSnapshot({},null,current.accountState.badgeIds),{revision:null,pending:false},cloud);
+          // The user explicitly requested recovery and the original bytes have
+          // already been backed up. Repair only malformed badge storage.
+          if(previous.cacheBlocked){
+            const rawBadges=await AsyncStorage.getItem(badgeHistoryKey(key));
+            try{parseBadgeHistory(rawBadges);}catch{
+              await AsyncStorage.setItem(badgeHistoryKey(key),JSON.stringify(result.snapshot.accountState.badgeIds));
+            }
+          }
+          syncMeta.current={key,revision:result.revision,ack:result.ack,conflict:false};
+          setDetailId(null);setReviewTarget(null);setModal('none');setShowFavorites(false);
+          applySnapshot(result.snapshot);
+          setCloudStatus('已讀取雲端資料，本機舊版本已備份');
+        } catch {syncMeta.current=previous;Alert.alert('重新讀取失敗','本機資料沒有被覆蓋，請稍後重試。');}
+        finally {reloading.current=false;setReloadBusy(false);}
+      }}
+    ]);
+  };
+  const exportPreviousBackup = async () => {
+    try {
+      const pointer=await AsyncStorage.getItem(storageKey+'_LATEST_BACKUP');
+      const key=pointer||storageKey+'_PRE_V3_BACKUP';
+      const raw=await AsyncStorage.getItem(key);
+      if(!raw) return Alert.alert('尚無舊版本備份','這台裝置沒有先前的移轉或衝突備份。');
+      const previousAvatar=pointer?await AsyncStorage.getItem(key+'_AVATAR'):null;
+      const originalRawCache=pointer?await AsyncStorage.getItem(key+'_RAW'):null;
+      const originalRawBadgeHistory=pointer?await AsyncStorage.getItem(key+'_BADGES_RAW'):null;
+      if(!accountStillActive()) return;
+      Alert.alert('匯出私人舊版本','含有私人帳號資料，請保存在自己的裝置，不要公開分享。',[
+        {text:'取消',style:'cancel'},
+        {text:'匯出',onPress:()=>{if(accountStillActive()) void Share.share({message:JSON.stringify({data:JSON.parse(raw),avatar:previousAvatar,originalRawCache,originalRawBadgeHistory})});}}
+      ]);
+    } catch {Alert.alert('備份讀取失敗','原本的備份未被刪除。');}
+  };
+  const syncBackend = async (path:'/api/sync'|'/api/test-notify')=>{
+    if(!sessionToken || !auth.logged) return Alert.alert('請先使用 Google 登入');
+    const ok=await flushCloud(true);
+    if(!ok) return Alert.alert('尚未完成雲端同步','請查看帳號頁的同步狀態。若有衝突，先備份再重新讀取雲端。');
+    if(path==='/api/sync') return Alert.alert('同步完成','帳號資料已保存至 MongoDB。');
+    try {const d=await accountRequest<{success:true;message:string}>('/api/test-notify',sessionToken,{}); Alert.alert('提醒測試',d.message);}
+    catch(error){Alert.alert('寄信測試失敗',error instanceof Error?error.message:'請稍後重試');}
+  };
+  const logout = async () => {
+    const key=storageKey, token=sessionToken;
+    if(latestSnapshot.current.key===key && latestSnapshot.current.ready){
+      const base=syncMeta.current;
+      if(base.cacheBlocked){setSessionToken(null);setAuth(a=>({...a,logged:false,email:'',name:'',pass:''}));if(token) void accountRequest('/api/auth/logout',token,{}).catch(()=>{});return;}
+      try {await persistSnapshot(key,latestSnapshot.current.snapshot,base.revision,base.ack!==snapshotKey(latestSnapshot.current.snapshot));}
+      catch {return Alert.alert('登出前儲存失敗','請先重試儲存或匯出備份，避免遺失本機變更。');}
+    }
+    setLoadedStorageKey(null);
+    setSessionToken(null);
+    setAuth(a=>({...a,logged:false,email:'',name:'',pass:''}));
+    if(token) void accountRequest('/api/auth/logout',token,{}).catch(()=>{});
+  };
 
   const unlocked = badges.filter((b) => b.isUnlocked).length;
   const exp = products.length * 15 + finished.length * 30 + unlocked * 25 + bonus;
   const lv = Math.floor(exp / 100) + 1;
-  const lvTitle = ['哈密瓜汽水兔', '四葉草幸運兔', '粉彩星星兔', '平成美妝女王'][Math.min(lv - 1, 3)];
+
 
   if (showSplash) {
     return (
@@ -824,6 +1026,34 @@ export default function App() {
         isFinished={splashFinished}
         onFinish={() => setShowSplash(false)}
       />
+    );
+  }
+
+  if (!isLoaded || reloadBusy) {
+    return (
+      <SafeAreaProvider>
+        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', gap: 12, backgroundColor: T.bg }}>
+          <ActivityIndicator size="large" color={T.btnBg} />
+          <Text style={{ color: T.text }}>{reloadBusy?'正在備份並讀取雲端…':'正在讀取帳號資料…'}</Text>
+        </View>
+      </SafeAreaProvider>
+    );
+  }
+
+  if(auth.logged && syncMeta.current.cacheBlocked){
+    return (
+      <SafeAreaProvider>
+        <SafeAreaView style={{flex:1,justifyContent:'center',padding:24,gap:18,backgroundColor:T.bg}}>
+          <Text style={{fontSize:20,fontWeight:'600',color:T.text}}>本機資料讀取失敗</Text>
+          <Text style={{color:T.sub,lineHeight:22}}>為避免覆蓋既有資料，已暫停修改和同步。請先保存備份，或登出再試。</Text>
+          <Pressable onPress={reloadCloud} style={{padding:14,borderRadius:12,backgroundColor:T.btnBg}}>
+            <Text style={{color:T.btnText,textAlign:'center'}}>備份並重新讀取雲端</Text>
+          </Pressable>
+          <Pressable onPress={logout} style={{padding:14,borderRadius:12,backgroundColor:T.inputBg}}>
+            <Text style={{color:T.text,textAlign:'center'}}>登出帳號</Text>
+          </Pressable>
+        </SafeAreaView>
+      </SafeAreaProvider>
     );
   }
 
@@ -848,9 +1078,9 @@ export default function App() {
                 </View>
               )}
               {tab === 'products' && (
-                <FlatTabs
+                <FlatTabs<ProductTab>
                   T={T}
-                  items={[['all', '全部'], ['finished', '已空瓶'], ['expiring', '快到期'], ['collections', '收藏集']]}
+                  items={[['all', '全部'], ['unopened', '未開封'], ['using', '使用中'], ['finished', '已空瓶'], ['expiring', '快到期'], ['collections', '收藏集']]}
                   current={sub.prod}
                   onChange={(prod) => { setActiveCat('全部'); setSub((v) => ({ ...v, prod })); }}
                 />
@@ -891,6 +1121,7 @@ export default function App() {
               </View>
             </View>
 
+            <View style={{ flex: 1 }}>
             <KeyboardAvoidingView
               style={{ flex: 1 }}
               behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -910,26 +1141,18 @@ export default function App() {
                     posts={posts}
                     setPosts={setPosts}
                     likedPostIds={likedPostIds}
-                    setLikedPostIds={setLikedPostIds}
+                    setLikedPostIds={scopedLiked}
                     myPostIds={myPostIds}
-                    setMyPostIds={setMyPostIds}
+                    setMyPostIds={scopedMyPosts}
                     commLoading={commLoading}
+                    currentLevel={lv}
                     onFetchPosts={fetchCommunityPosts}
                     onNavigateTab={(nextTab, subProd) => {
-                      if (subProd) setSub((v) => ({ ...v, prod: subProd === 'using' ? 'all' : subProd }));
+                      if (subProd) setSub((v) => ({ ...v, prod: subProd }));
                       setTab(nextTab);
                     }}
                     onOpenProductDetail={(id) => setDetailId(id)}
                     onGoAdd={() => openProductForm()}
-                    onPet={() => {
-                      const lines = [
-                        '今天適合擦溫柔奶茶色',
-                        '記得先用快到期的保養品喔',
-                        '小兔正在陪你整理化妝櫃',
-                        '今天也辛苦了，好好保養一下',
-                      ];
-                      showToast(lines[Math.floor(Math.random() * lines.length)]);
-                    }}
                     showToast={showToast}
                     {...({ themeMode, T } as any)}
                   />
@@ -1014,10 +1237,11 @@ export default function App() {
                     posts={posts}
                     setPosts={setPosts}
                     likedPostIds={likedPostIds}
-                    setLikedPostIds={setLikedPostIds}
+                    setLikedPostIds={scopedLiked}
                     myPostIds={myPostIds}
-                    setMyPostIds={setMyPostIds}
+                    setMyPostIds={scopedMyPosts}
                     commLoading={commLoading}
+                    currentLevel={lv}
                     onFetchPosts={fetchCommunityPosts}
                     onOpenProductDetail={(id) => setDetailId(id)}
                     onOpenReviewModal={(p) => {
@@ -1043,6 +1267,13 @@ export default function App() {
                     onLogin={handleLogin}
                     {...({ googleDisabled: !googleReq, onGoogleLogin: () => promptGoogleAsync() } as any)}
                     onSyncBackend={(path) => syncBackend(path)}
+                    cloudStatus={cloudStatus}
+                    onReloadCloud={reloadCloud}
+                    onExportPreviousBackup={exportPreviousBackup}
+                    onLogout={logout}
+                    avatarUri={avatar}
+                    onAvatarChange={setAvatar}
+                    accountBackup={snapshot}
                     onShowOnboarding={() => setShowOnboarding(true)}
                     products={products}
                     usageLogs={usageLogs}
@@ -1051,12 +1282,17 @@ export default function App() {
                     finishedCount={finished.length}
                     unlockedCount={unlocked}
                     lv={lv}
-                    lvTitle={lvTitle}
                     {...({ themeMode, T, onChangeTheme: toggleThemeMode } as any)}
                   />
                 )}
               </ScrollView>
             </KeyboardAvoidingView>
+            {tab === 'dashboard' && <FloatingOmikuji
+              using={using}
+              onOpenProduct={(id) => setDetailId(id)}
+              onGoAdd={() => openProductForm()}
+            />}
+            </View>
 
             {/* 底部導覽列 */}
             <PixelBox
@@ -1097,9 +1333,10 @@ export default function App() {
                 setShowCatEditPage(true);
               }
             }}
+            keyboardAware
             title={`✦ ${editingId ? '編輯商品' : '新增商品'}`}
           >
-            <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+            <ScrollView style={{ flexShrink: 1 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator>
               <View style={{ flexDirection: 'row', gap: 12, marginTop: 12 }}>
                 <Pressable
                   onPress={() =>
@@ -1135,30 +1372,71 @@ export default function App() {
                     placeholderTextColor={HEISEI.colors.textMuted}
                     style={[s.input, { paddingVertical: 9 }]}
                   />
-                  <Pressable onPress={openDatePicker} style={[s.dateField, { paddingVertical: 9 }]}>
-                    <Ionicons
-                      name="calendar-outline"
-                      size={16}
-                      color={form.expiry ? HEISEI.colors.ink : HEISEI.colors.textMuted}
-                    />
-                    <Text
-                      style={[s.dateFieldTxt, !form.expiry && { color: HEISEI.colors.textMuted }]}
-                      numberOfLines={1}
-                    >
-                      {form.expiry || '有效期限（選填）'}
-                    </Text>
-                    {!!form.expiry && (
-                      <Pressable
-                        onPress={(e) => {
-                          e.stopPropagation?.();
-                          setForm((prev) => ({ ...prev, expiry: '' }));
-                        }}
-                        hitSlop={8}
-                      >
-                        <Ionicons name="close-circle" size={16} color={HEISEI.colors.textMuted} />
-                      </Pressable>
-                    )}
+                </View>
+              </View>
+              <Text style={s.secLabel}>商品狀態</Text>
+              {form.status === 'finished' ? (
+                <Text style={s.txt}>已空瓶（保留歷史紀錄）</Text>
+              ) : (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {(['unopened', 'using'] as const).map((status) => (
+                    <Pressable key={status} onPress={() => changeFormStatus(status)}
+                      accessibilityRole="button" accessibilityState={{ selected: form.status === status }}
+                      style={[s.chip, form.status === status && s.chipOn]}>
+                      <Text style={[s.pillTxt, form.status === status && { color: '#FFFFFF' }]}>
+                        {status === 'using' ? '使用中（已開封）' : '未開封'}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+              {!!editingId && !hasCompleteExpiry(form) && (
+                <Text style={[s.sub, { marginTop: 8 }]}>
+                  舊商品原效期：{getEffectiveExpiry(form) || '未設定'}。{form.status === 'finished' ? '可保留舊空瓶紀錄，或補齊效期。' : '請補齊包裝效期、開封後月數及適用的開封日期。'}
+                </Text>
+              )}
+              <Text style={s.secLabel}>未開封有效期限（必填）</Text>
+              <Pressable onPress={() => openDatePicker('unopenedExpiry')} style={s.dateField}>
+                <Ionicons name="calendar-outline" size={18} color={HEISEI.colors.textMuted} />
+                <Text style={[s.dateFieldTxt, !form.unopenedExpiry && { color: HEISEI.colors.textMuted }]}>
+                  {form.unopenedExpiry || '選擇包裝標示的有效期限'}
+                </Text>
+              </Pressable>
+              <Text style={s.secLabel}>開封後可使用月數（必填）</Text>
+              <TextInput
+                accessibilityLabel="開封後可使用月數"
+                value={paoInput}
+                onChangeText={setPaoInput}
+                keyboardType="number-pad"
+                placeholder="例如 12（12M）"
+                placeholderTextColor={HEISEI.colors.textMuted}
+                style={s.input}
+              />
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5, marginTop: 8 }}>
+                {[3, 6, 12, 18, 24, 36].map((n) => (
+                  <Pressable key={n} onPress={() => setPaoInput(String(n))}
+                    style={[s.chip, parsePaoMonths(paoInput) === n && s.chipOn]}>
+                    <Text style={[s.pillTxt, parsePaoMonths(paoInput) === n && { color: '#FFFFFF' }]}>{n}M</Text>
                   </Pressable>
+                ))}
+              </View>
+              {form.status !== 'unopened' && (
+                <>
+                  <Text style={s.secLabel}>實際開封日期{form.status === 'using' ? '（必填）' : '（選填）'}</Text>
+                  <Pressable onPress={() => openDatePicker('openedAt')} style={s.dateField}>
+                    <Ionicons name="calendar-outline" size={18} color={HEISEI.colors.textMuted} />
+                    <Text style={[s.dateFieldTxt, !form.openedAt && { color: HEISEI.colors.textMuted }]}>
+                      {form.openedAt || '選擇實際開封日'}
+                    </Text>
+                  </Pressable>
+                </>
+              )}
+              <View style={[s.prodTagBox, { marginTop: 12, alignItems: 'flex-start' }]}>
+                <View style={{ flex: 1, gap: 3 }}>
+                  <Text style={s.sub}>開封後到期日：{form.status === 'unopened' ? '尚未開始計算' : previewOpenedExpiry || '待計算'}</Text>
+                  <Text style={s.title}>實際到期日：{previewExpiry || '待填寫'}</Text>
+                  {form.status !== 'finished' && !!previewExpiry && getProductDaysLeft(expiryPreviewForm) < 0 && <Text style={[s.sub, { color: HEISEI.colors.danger }]}>此商品已超過實際到期日。</Text>}
+                  <Text style={s.sub}>{form.status === 'finished' ? '已空瓶不會發送效期提醒。' : '未開封依包裝效期提醒；開封後取兩個日期較早者。'}</Text>
                 </View>
               </View>
               <Text style={s.secLabel}>購入價格（NT$，選填）</Text>
@@ -1227,7 +1505,7 @@ export default function App() {
           </SheetModal>
 
           {/* 彈窗 A-2：內建日曆選擇有效期限 */}
-          <CenterModal visible={showDatePicker} onClose={() => setShowDatePicker(false)} title="選擇有效期限" rightLabel="取消">
+          <CenterModal visible={showDatePicker} onClose={() => setShowDatePicker(false)} title={dateTarget === 'openedAt' ? '選擇實際開封日期' : '選擇未開封有效期限'} rightLabel="取消">
             <View style={s.calSelectorRow}>
               <Pressable
                 onPress={() => setCalMode((prev) => (prev === 'year' ? 'day' : 'year'))}
@@ -1312,16 +1590,18 @@ export default function App() {
                   {calendarCells.map((day, idx) => {
                     if (day === null) return <View key={`empty_${idx}`} style={s.calCell} />;
                     const dateStr = formatDateStr(calCursor.year, calCursor.month, day);
-                    const isSelected = form.expiry === dateStr;
-                    const isToday = todayStr === dateStr;
+                    const isSelected = form[dateTarget] === dateStr;
+                    const isToday = taipeiToday() === dateStr;
+                    const disabled = dateTarget === 'openedAt' && dateStr > taipeiToday();
                     return (
                       <Pressable
                         key={dateStr}
+                        disabled={disabled}
                         onPress={() => {
-                          setForm((prev) => ({ ...prev, expiry: dateStr }));
+                          setForm((prev) => ({ ...prev, [dateTarget]: dateStr }));
                           setShowDatePicker(false);
                         }}
-                        style={s.calCell}
+                        style={[s.calCell, disabled && { opacity: 0.3 }]}
                       >
                         <View
                           style={[
@@ -1344,7 +1624,7 @@ export default function App() {
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
               <Pressable
                 onPress={() => {
-                  setForm((prev) => ({ ...prev, expiry: '' }));
+                  setForm((prev) => ({ ...prev, [dateTarget]: '' }));
                   setShowDatePicker(false);
                 }}
                 style={[s.btnCancel, { paddingVertical: 11 }]}
@@ -1353,7 +1633,7 @@ export default function App() {
               </Pressable>
               <Pressable
                 onPress={() => {
-                  setForm((prev) => ({ ...prev, expiry: todayStr }));
+                  setForm((prev) => ({ ...prev, [dateTarget]: taipeiToday() }));
                   setShowDatePicker(false);
                 }}
                 style={[s.btnConfirm, { paddingVertical: 11 }]}
@@ -1420,7 +1700,7 @@ export default function App() {
               {pending.length ? (
                 pending.map((p) => {
                   const isSelected = selectedExpiryIds.includes(p.id);
-                  const daysLeft = getDaysLeft(p.expiry);
+                  const daysLeft = getProductDaysLeft(p);
                   return (
                     <Pressable
                       key={p.id}
@@ -1448,7 +1728,7 @@ export default function App() {
                           {p.brand} {p.name}
                         </Text>
                         <Text style={{ color: HEISEI.colors.danger, fontSize: 11, fontWeight: '700', marginTop: 2 }}>
-                          效期 {p.expiry}
+                          效期 {getEffectiveExpiry(p)} · {productStatusLabel(p.status)}
                         </Text>
                       </View>
                       <Pressable
@@ -1502,15 +1782,14 @@ export default function App() {
           </CenterModal>
 
           {/* 彈窗 E：商品詳情 */}
-          <SheetModal visible={!!detail} onClose={handleCloseDetail} bg={HEISEI.colors.bgSoft}>
+          <SheetModal visible={!!detail} onClose={handleCloseDetail} title="商品詳情" bg={HEISEI.colors.bgSoft} fillHeight>
             {detail && (
-              <ScrollView showsVerticalScrollIndicator={false}>
+              <ScrollView style={{ flex: 1, minHeight: 0 }} nestedScrollEnabled showsVerticalScrollIndicator>
                 <View style={s.row}>
                   <View style={{ flex: 1 }}>
                     <Text style={s.brand}>{detail.brand} / {detail.zone}</Text>
                     <Text style={s.h1}>{detail.name}</Text>
                   </View>
-                  <CandyButton small tone="pink" label="關閉" onPress={handleCloseDetail} />
                 </View>
                 {!!detail.photo && (
                   <View style={[s.photoFrame, { width: '100%', height: 150, marginVertical: 10 }]}>
@@ -1522,8 +1801,12 @@ export default function App() {
                     [
                       ['分類', detail.category],
                       ['購入價格', formatPrice(detail.price)],
-                      ['效期', detail.expiry || '無期限'],
-                      ['狀態', detail.status === 'finished' ? '已空瓶' : '使用中'],
+                      ['狀態', productStatusLabel(detail.status)],
+                      ['未開封有效期限', detail.unopenedExpiry || '待補'],
+                      ['開封後可使用', parsePaoMonths(detail.paoMonths) ? `${detail.paoMonths} 個月` : '待補'],
+                      ['實際開封日期', detail.status === 'unopened' ? '尚未開封' : detail.openedAt || '未記錄'],
+                      ['開封後到期日', detail.status === 'unopened' ? '尚未開始' : getOpenedExpiry(detail) || '待計算'],
+                      [hasCompleteExpiry(detail) ? '實際到期日' : '原有效期限', getEffectiveExpiry(detail) || '未設定'],
                       ['累計使用', `${detail.useCount || 0} 次`],
                     ] as [string, string][]
                   ).map(([k, v]) => (
@@ -1533,6 +1816,7 @@ export default function App() {
                     </View>
                   ))}
                 </View>
+                {!hasCompleteExpiry(detail) && detail.status !== 'finished' && <Text style={[s.sub, { marginBottom: 8 }]}>此為舊商品，仍沿用原有效期限提醒；請編輯補齊雙效期。</Text>}
                 {!!detail.notes && <Text style={[s.sub, { marginBottom: 8 }]}>備註：{detail.notes}</Text>}
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingBottom: 8 }}>
                   <CandyButton
@@ -1545,6 +1829,12 @@ export default function App() {
                       openProductForm(t);
                     }}
                   />
+                  {detail.status === 'unopened' && (
+                    <CandyButton small tone="melon" label="標記為已開封" onPress={() => {
+                      setDetailId(null);
+                      openProductForm(detail, true);
+                    }} />
+                  )}
                   <CandyButton
                     small
                     tone="yellow"
@@ -1554,7 +1844,7 @@ export default function App() {
                       setLocalReview({ rating: detail.rating || 5, text: detail.review || '' });
                     }}
                   />
-                  <CandyButton
+                  {detail.status === 'using' && <CandyButton
                     small
                     tone="melon"
                     label="空瓶 +30EXP"
@@ -1565,7 +1855,7 @@ export default function App() {
                       handleCloseDetail();
                       showToast('已標記空瓶！+30 EXP');
                     }}
-                  />
+                  />}
                   <CandyButton
                     small
                     tone="pink"

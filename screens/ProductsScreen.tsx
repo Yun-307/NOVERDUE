@@ -12,8 +12,10 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { APP_THEMES, AppTheme, getDaysLeft, HEISEI, Product, ThemeMode } from '../theme';
+import { APP_THEMES, AppTheme, HEISEI, Product, ThemeMode } from '../theme';
 import { formatPrice } from '../src/pricing';
+import { getEffectiveExpiry, getProductDaysLeft, isProductExpiring, productStatusLabel } from '../src/productExpiry';
+import type { ProductTab } from '../src/productExpiry';
 
 type AppProduct = Product & { useCount?: number };
 
@@ -31,7 +33,7 @@ const isInCategory = (p: AppProduct, cat: string) =>
   cat === '全部' || p.category === cat || (Array.isArray(p.collections) && p.collections.includes(cat));
 
 type Props = {
-  subProd: 'all' | 'finished' | 'expiring' | 'collections';
+  subProd: ProductTab;
   products: AppProduct[];
   categories: string[];
   activeCat: string;
@@ -101,7 +103,7 @@ export const ProductsScreen: React.FC<Props> = ({
   const visibleProducts = products.filter((p) => {
   const matchTab =
     subProd === 'all' ||
-    (subProd === 'expiring' ? p.status !== 'finished' && !!p.expiry && getDaysLeft(p.expiry) <= 30 : p.status === subProd);
+    (subProd === 'expiring' ? isProductExpiring(p) : p.status === subProd);
   return (
     matchTab &&
     (!search || `${p.brand}${p.name}${p.category}`.toLowerCase().includes(search.toLowerCase()))
@@ -373,7 +375,7 @@ export const ProductsScreen: React.FC<Props> = ({
       {subProd !== 'collections' && <View style={s.sectionNoBorder}>
         <View style={s.secRow}>
           <Text style={[s.secTitle, { color: T.text }]}>
-            {subProd === 'all' ? '全部單品' : subProd === 'finished' ? '已空瓶單品' : '快到期／已過期單品'}
+            {subProd === 'all' ? '全部單品' : subProd === 'finished' ? '已空瓶單品' : subProd === 'unopened' ? '未開封單品' : subProd === 'using' ? '使用中單品' : '快到期／已過期單品'}
           </Text>
           <Pressable
             onPress={() => setShowManagePage(true)}
@@ -391,9 +393,10 @@ export const ProductsScreen: React.FC<Props> = ({
           <View style={s.prodGrid}>
             {visibleProducts.map((p) => {
               const isFinished = p.status === 'finished';
-              const daysLeft = getDaysLeft(p.expiry);
-              const isExpired = !isFinished && !!p.expiry && daysLeft < 0;
-              const isSoon = !isFinished && !!p.expiry && daysLeft >= 0 && daysLeft <= 30;
+              const effective = getEffectiveExpiry(p);
+              const daysLeft = getProductDaysLeft(p);
+              const isExpired = !isFinished && !!effective && daysLeft < 0;
+              const isSoon = !isFinished && !!effective && daysLeft >= 0 && daysLeft <= 30;
               return (
                 <Pressable
                   key={p.id}
@@ -446,10 +449,11 @@ export const ProductsScreen: React.FC<Props> = ({
                           { color: isExpired ? '#D32F2F' : isSoon ? T.heart : isFinished ? T.text : T.sub },
                         ]}
                       >
-                        {isFinished ? '已空瓶' : isExpired ? `已過期 ${Math.abs(daysLeft)} 天` : p.expiry || '使用中'}
+                        {isExpired ? `已過期 ${Math.abs(daysLeft)} 天` : productStatusLabel(p.status)}
                       </Text>
                     </View>
                   </View>
+                  <Text style={[s.sub, { color: T.sub, marginTop: 3 }]}>{isExpired ? productStatusLabel(p.status) + ' · ' : ''}{effective || '效期待補'}</Text>
                 </Pressable>
               );
             })}
@@ -522,9 +526,9 @@ export const ProductsScreen: React.FC<Props> = ({
                             {p.brand.slice(0, 2).toUpperCase() || 'HR'}
                           </Text>
                         )}
-                        {isFinished && (
+                        {(isFinished || p.status === 'unopened') && (
                           <View style={s.gridEmptyBadge}>
-                            <Text style={{ fontSize: 10, fontWeight: '700', color: '#FFFFFF' }}>空瓶</Text>
+                            <Text style={{ fontSize: 10, fontWeight: '700', color: '#FFFFFF' }}>{isFinished ? '空瓶' : '未開封'}</Text>
                           </View>
                         )}
                         {manageSelectMode && (
@@ -776,9 +780,9 @@ export const ProductsScreen: React.FC<Props> = ({
                                 {p.brand.slice(0, 2).toUpperCase() || 'HR'}
                               </Text>
                             )}
-                            {isFinished && (
+                            {(isFinished || p.status === 'unopened') && (
                               <View style={s.gridEmptyBadge}>
-                                <Text style={{ fontSize: 10, fontWeight: '700', color: '#FFFFFF' }}>空瓶</Text>
+                                <Text style={{ fontSize: 10, fontWeight: '700', color: '#FFFFFF' }}>{isFinished ? '空瓶' : '未開封'}</Text>
                               </View>
                             )}
                             {catEditSelectMode && (

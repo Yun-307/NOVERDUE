@@ -1,8 +1,9 @@
 import Svg, { Path } from 'react-native-svg';
-import React, { useEffect, useRef } from 'react';
-import { Animated, Modal, PanResponder, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import React from 'react';
+import { Animated, KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { HEISEI, Tab, Tone, TONE_BG } from '../theme';
+import { useSheetDrag } from '../hooks/useSheetDrag';
 
 export type AnimalKind = 'bunny' | 'cat' | 'dog' | 'fox' | 'hamster' | 'owl' | 'bird' | 'fish' | 'pig' | 'crab' | 'sheep';
 
@@ -56,7 +57,7 @@ export const OraclePaperModal = ({
 
 // 4. 共用底部抽屜彈窗（預設 maxHeight 88%，支援下滑手勢與點擊空白處關閉）
 export const SheetModal = ({
-  visible, onClose, title, children, maxHeight = '88%', bg, titleColor
+  visible, onClose, title, children, maxHeight = '88%', bg, titleColor, keyboardAware = false, fillHeight = false
 }: {
   visible: boolean;
   onClose: () => void;
@@ -65,56 +66,27 @@ export const SheetModal = ({
   maxHeight?: any;
   bg?: string;
   titleColor?: string;
+  keyboardAware?: boolean;
+  fillHeight?: boolean;
 }) => {
-  const translateY = useRef(new Animated.Value(0)).current;
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  const { translateY, panHandlers } = useSheetDrag(visible, onClose);
 
-  // 每次重新開啟時歸零位移
-  useEffect(() => {
-    if (visible) translateY.setValue(0);
-  }, [visible, translateY]);
-
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 4,
-      onPanResponderMove: (_, g) => {
-        if (g.dy > 0) translateY.setValue(g.dy);
-      },
-      onPanResponderRelease: (_, g) => {
-        if (g.dy > 90 || g.vy > 0.8) {
-          Animated.timing(translateY, {
-            toValue: 600,
-            duration: 180,
-            useNativeDriver: true
-          }).start(() => onCloseRef.current());
-        } else {
-          Animated.spring(translateY, {
-            toValue: 0,
-            bounciness: 6,
-            useNativeDriver: true
-          }).start();
-        }
-      }
-    })
-  ).current;
-
+  const Overlay = keyboardAware ? KeyboardAvoidingView : View;
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={ui.sheetOverlay}>
+      <Overlay style={ui.sheetOverlay} {...(keyboardAware ? { behavior: Platform.OS === 'ios' ? 'padding' as const : 'height' as const } : {})}>
         {/* 點擊背景空白處關閉 */}
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
         <Animated.View
           style={[
             ui.quickSheet,
-            maxHeight ? { maxHeight } : null,
+            maxHeight ? { maxHeight, ...(fillHeight ? { height: maxHeight } : {}) } : null,
             bg ? { backgroundColor: bg } : null,
             { transform: [{ translateY }] }
           ]}
         >
           {/* 頂部抓取區：擴大觸控熱區方便手指下滑 */}
-          <View {...panResponder.panHandlers} style={ui.grabberArea}>
+          <View {...panHandlers} style={ui.grabberArea}>
             <View style={ui.grabber} />
             {title && (
               <View style={[ui.row, { marginTop: 6 }]}>
@@ -125,7 +97,7 @@ export const SheetModal = ({
           </View>
           {children}
         </Animated.View>
-      </View>
+      </Overlay>
     </Modal>
   );
 };

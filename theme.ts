@@ -1,3 +1,6 @@
+import type { ProductStatus } from './src/productExpiry';
+import { daysUntilDate } from './src/productExpiry';
+
 export type Tab = 'dashboard' | 'products' | 'stats' | 'records' | 'profile';
 export type Tone = 'cream' | 'melon' | 'pink' | 'yellow' | 'lilac' | 'sky' | 'peach';
 export type TempKey = 'cold' | 'cool' | 'warm' | 'hot';
@@ -10,10 +13,16 @@ export interface Product {
   price?: number | null;
   tone?: '暖色調' | '冷色調';
   zone: string;
+  /** 舊版相容欄位：已完成雙效期設定後，保存實際到期日。 */
   expiry: string;
+  unopenedExpiry?: string;
+  paoMonths?: number | null;
+  openedAt?: string;
+  openedExpiry?: string;
+  effectiveExpiry?: string;
   photo: string;
   notes: string;
-  status: 'using' | 'finished';
+  status: ProductStatus;
   collections: string[];
   liked: boolean;
   rating?: number;
@@ -34,6 +43,8 @@ export interface CommunityPost {
   tags: string[];
   text: string;
   likes: number;
+  /** 發文當下的匿名等級快照；舊資料不補造。 */
+  level?: number | null;
 }
 
 export const PX = 0;
@@ -100,13 +111,7 @@ export const getTodayStr = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
-export const getDaysLeft = (expiry: string) => {
-  if (!expiry) return 9999;
-  const target = new Date(`${expiry}T00:00:00`).getTime();
-  if (Number.isNaN(target)) return 9999;
-  const now = new Date(`${getTodayStr()}T00:00:00`).getTime();
-  return Math.ceil((target - now) / 86400000);
-};
+export const getDaysLeft = (expiry: string) => daysUntilDate(expiry);
 export type ThemeMode = 'warm' | 'dark';
 
 export type AppTheme = {

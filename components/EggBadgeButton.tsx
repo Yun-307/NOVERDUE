@@ -25,6 +25,7 @@ export type EggBadgeButtonProps = {
   /** 外框或底色主題色（選填） */
   accentColor?: string;
   onPress?: (isOpen: boolean) => void;
+  accessibilityLabel?: string;
 };
 
 export default function EggBadgeButton({
@@ -33,6 +34,7 @@ export default function EggBadgeButton({
   dim = false,
   accentColor = '#FFFDF8',
   onPress,
+  accessibilityLabel,
 }: EggBadgeButtonProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
@@ -96,6 +98,8 @@ export default function EggBadgeButton({
   return (
     <Pressable
       onPress={handlePress}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
       onPressIn={handlePressIn}
       onPressOut={handlePressOut}
       disabled={!onPress && controlledOpen !== undefined}
