@@ -8,16 +8,18 @@ const cron = require('node-cron');
 const { MongoClient } = require('mongodb');
 const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
+const account = require('./accountSync');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PUT', 'DELETE'], allowedHeaders: ['Content-Type'] }));
+app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PUT', 'DELETE'], allowedHeaders: ['Content-Type', 'Authorization'] }));
 app.use(express.json({ limit: '15mb' }));
 
 // 連接 MongoDB Atlas 雲端資料庫（對齊原本的 noverdue / user_products 集合）
 const MONGODB_URI = process.env.MONGODB_URI;
 let usersCollection = null;
+let sessionsCollection = null;
 
 async function connectDB() {
   if (!MONGODB_URI) {
@@ -28,7 +30,15 @@ async function connectDB() {
     const client = new MongoClient(MONGODB_URI);
     await client.connect();
     const db = client.db('noverdue');
-    usersCollection = db.collection('user_products');
+    const users = db.collection('user_products');
+    const sessions = db.collection('account_sessions');
+    usersCollection=users; // Keep the existing scheduled reminder working if an auth index requires review.
+    // Index creation is non-destructive; duplicate legacy identities require manual review.
+    await users.createIndex({email:1},{unique:true,name:'noverdue_email_unique_v3'});
+    await users.createIndex({googleSub:1},{unique:true,name:'noverdue_google_sub_unique_v3',partialFilterExpression:{googleSub:{$type:'string'}}});
+    await sessions.createIndex({expiresAt:1},{expireAfterSeconds:0});
+    usersCollection = users;
+    sessionsCollection = sessions;
     console.log('[系統啟動] 已成功連線至 MongoDB 雲端資料庫 (noverdue.user_products)');
   } catch (err) {
     console.error('[錯誤] 連線 MongoDB 失敗:', err);
@@ -41,10 +51,110 @@ function escapeHtml(value) {
   })[char]);
 }
 
+// The data server independently verifies Google's ID token. The existing
+// noverdue-render-api Google login service does not need to be changed.
+const googleClientIds = (process.env.GOOGLE_CLIENT_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+let googleClientPromise;
+async function getGoogleClient() {
+  if (!googleClientPromise) googleClientPromise = import('google-auth-library').then(({ OAuth2Client }) => new OAuth2Client());
+  return googleClientPromise;
+}
+function respondError(res, e) {
+  if (e.status) return res.status(e.status).json({ success:false, message:e.message });
+  console.error('[Account API]', e.message);
+  return res.status(500).json({success:false,message:'伺服器處理失敗'});
+}
+function requireDatabase(req,res,next) {
+  if (!usersCollection || !sessionsCollection) return res.status(503).json({success:false,message:'資料庫尚未連線完成'});
+  next();
+}
+app.post('/api/auth/session', requireDatabase, async (req,res)=>{
+  if (!googleClientIds.length) return res.status(503).json({success:false,message:'後端尚未設定 GOOGLE_CLIENT_IDS'});
+  const header=req.headers.authorization;
+  if (typeof header !== 'string' || !header.startsWith('Bearer ') || header.length>20000) return res.status(401).json({success:false,message:'請使用 Google 登入'});
+  let identity;
+  try {
+    const client=await getGoogleClient();
+    const ticket=await client.verifyIdToken({idToken:header.slice(7),audience:googleClientIds});
+    identity=account.checkIdentity(ticket.getPayload());
+  } catch(e) { return res.status(e.status || 401).json({success:false,message:e.status ? e.message : 'Google 登入憑證無效或已過期'}); }
+  try {
+    // Bind an existing document in place; do not delete or replace legacy products.
+    const bySub=await usersCollection.findOne({googleSub:identity.sub});
+    if (bySub && bySub.email !== identity.email) throw account.bad('此 Google 帳號的信箱已變更，請由管理者確認舊資料後再移轉',409);
+    const byEmail=await usersCollection.findOne({email:identity.email});
+    if (byEmail?.googleSub && byEmail.googleSub!==identity.sub) throw account.bad('帳號資料已綁定其他身分，請聯繫管理者',409);
+    await usersCollection.updateOne(
+      {email:identity.email,$or:[{googleSub:{$exists:false}},{googleSub:null},{googleSub:identity.sub}]},
+      {$set:{googleSub:identity.sub},$setOnInsert:{email:identity.email,products:null,revision:0,createdAt:new Date()}},
+      {upsert:true}
+    );
+    const session=account.makeSession();
+    await sessionsCollection.insertOne({_id:session.digest,googleSub:identity.sub,email:identity.email,expiresAt:session.expiresAt,createdAt:new Date()});
+    res.set('Cache-Control','no-store');
+    res.json({success:true,sessionToken:session.token,expiresAt:session.expiresAt.toISOString(),user:{email:identity.email,name:identity.name}});
+  } catch(e) {
+    if(e.code===11000) return res.status(409).json({success:false,message:'帳號資料綁定衝突，請聯繫管理者'});
+    respondError(res,e);
+  }
+});
+async function requireAccount(req,res,next) {
+  if (!usersCollection || !sessionsCollection) return res.status(503).json({success:false,message:'資料庫尚未連線完成'});
+  const raw=account.bearer(req);
+  if (!raw) return res.status(401).json({success:false,message:'請使用新版 App 登入 Google'});
+  try {
+    const digest=account.hashToken(raw);
+    const session=await sessionsCollection.findOne({_id:digest,expiresAt:{$gt:new Date()}});
+    if (!session) return res.status(401).json({success:false,message:'登入已過期，請重新登入 Google'});
+    const owner=await usersCollection.findOne({googleSub:session.googleSub,email:session.email});
+    if (!owner) return res.status(401).json({success:false,message:'登入帳號已變更'});
+    for (const provided of [req.query?.email, req.body?.email]) {
+      if (provided!==undefined && account.emailOf(provided)!==session.email) return res.status(403).json({success:false,message:'不可操作其他帳號'});
+    }
+    req.account={sub:session.googleSub,email:session.email,digest,owner};
+    res.set('Cache-Control','no-store');
+    next();
+  } catch(e) { respondError(res,e); }
+}
+app.post('/api/auth/logout', requireAccount, async(req,res)=>{
+  try {await sessionsCollection.deleteOne({_id:req.account.digest});res.json({success:true});}
+  catch(e){respondError(res,e);}
+});
+
+// Read and write the same noverdue.user_products account document.
+// Revision comparison prevents a stale phone from replacing a newer snapshot.
+app.get('/api/data', requireAccount, (req,res)=>{
+  const d=req.account.owner;
+  res.json({
+    success:true, revision:account.revisionOf(d),
+    products:Array.isArray(d.products)?d.products:null,
+    accountState:d.accountState || null,
+    collections:Array.isArray(d.collections)?d.collections:account.DEFAULT_COLLECTIONS,
+    gamification:d.gamification || null,
+    communityReviews:Array.isArray(d.communityReviews)?d.communityReviews:[]
+  });
+});
+app.post('/api/sync', requireAccount, async(req,res)=>{
+  try {
+    const input=account.normalizeSnapshot(req.body);
+    const doc=req.account.owner;
+    if (input.revision!==account.revisionOf(doc)) return res.status(409).json({success:false,code:'REVISION_CONFLICT',message:'雲端資料已有更新，未覆蓋任何資料'});
+    const state=account.withPermanentHistory(doc.accountState,input.state);
+    // The version and all fields are saved atomically in one MongoDB document.
+    const versionFilter=input.revision===0?{$or:[{revision:0},{revision:{$exists:false}}]}:{revision:input.revision};
+    const result=await usersCollection.updateOne(
+      {_id:doc._id,googleSub:req.account.sub,...versionFilter},
+      {$set:{products:input.products,accountState:state,collections:state.collections,updatedAt:new Date()},$inc:{revision:1}}
+    );
+    if (!result.matchedCount) return res.status(409).json({success:false,code:'REVISION_CONFLICT',message:'雲端資料已有更新，未覆蓋任何資料'});
+    res.json({success:true,revision:input.revision+1,accountState:state,message:'帳號資料同步完成'});
+  } catch(e) {respondError(res,e);}
+});
+
 // Cloudinary 圖片上傳：金鑰僅存於 Render 後端環境變數。
 cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME || 'kbvfnsrz', api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
 const imageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: (_req, file, cb) => cb(null, ['image/jpeg','image/png','image/webp'].includes(file.mimetype)) });
-app.post('/api/images/upload', imageUpload.single('image'), async (req, res) => {
+app.post('/api/images/upload', requireAccount, imageUpload.single('image'), async (req, res) => {
   if (!process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) return res.status(503).json({ success: false, message: 'Cloudinary 尚未設定' });
   if (!req.file) return res.status(400).json({ success: false, message: '請提供 JPG、PNG 或 WebP 圖片（最大 5MB）' });
   try {
@@ -54,70 +164,6 @@ app.post('/api/images/upload', imageUpload.single('image'), async (req, res) => 
     });
     res.json({ success: true, url: result.secure_url, publicId: result.public_id });
   } catch (error) { console.error('圖片上傳失敗', error); res.status(502).json({ success: false, message: '圖片雲端上傳失敗' }); }
-});
-
-// 1. 寫入與同步資料 API
-app.post('/api/sync', async (req, res) => {
-  const { email, products, collections, gamification, communityReviews, trust } = req.body;
-  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-
-  if (!/^\S+@\S+\.\S+$/.test(normalizedEmail) || !Array.isArray(products)) {
-    return res.status(400).json({ success: false, message: '參數不正確' });
-  }
-  if (!usersCollection) {
-    return res.status(503).json({ success: false, message: '資料庫尚未連線完成' });
-  }
-
-  try {
-    const updateFields = {
-      email: normalizedEmail,
-      products,
-      updatedAt: new Date()
-    };
-    if (Array.isArray(collections)) updateFields.collections = collections;
-    if (gamification) updateFields.gamification = gamification;
-    if (Array.isArray(communityReviews)) updateFields.communityReviews = communityReviews;
-    if (trust) updateFields.trust = trust;
-
-    await usersCollection.updateOne(
-      { email: normalizedEmail },
-      { $set: updateFields },
-      { upsert: true }
-    );
-    console.log(`[資料同步] 使用者 ${normalizedEmail} 已寫入 MongoDB 共 ${products.length} 筆資料`);
-    res.json({ success: true, message: '資料同步完成' });
-  } catch (err) {
-    console.error('[錯誤] 寫入資料庫失敗:', err);
-    res.status(500).json({ success: false, message: '資料庫寫入失敗' });
-  }
-});
-
-// 2. 讀取會員雲端資料 API（無資料時明確回傳 products: null 供前端防覆蓋判斷）
-app.get('/api/data', async (req, res) => {
-  const email = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
-  if (!/^\S+@\S+\.\S+$/.test(email)) {
-    return res.status(400).json({ success: false, message: 'Email 格式不正確' });
-  }
-  if (!usersCollection) {
-    return res.status(503).json({ success: false, message: '資料庫尚未連線完成' });
-  }
-
-  try {
-    const userDoc = await usersCollection.findOne({ email });
-    if (!userDoc) {
-      return res.json({ success: true, products: null });
-    }
-    res.json({
-      success: true,
-      products: Array.isArray(userDoc.products) ? userDoc.products : [],
-      collections: userDoc.collections || ['全部', '日常必備', '底妝精選', '晚間修護'],
-      gamification: userDoc.gamification || null,
-      communityReviews: userDoc.communityReviews || []
-    });
-  } catch (err) {
-    console.error('[錯誤] 讀取資料庫失敗:', err);
-    res.status(500).json({ success: false, message: '資料庫讀取失敗' });
-  }
 });
 
 // 3. 過期提醒寄信邏輯（改用 Resend HTTPS API，徹底解決 Render Connection timeout）
@@ -204,8 +250,7 @@ async function sendExpiryEmail(userEmail, expiringProducts) {
 
 async function checkAndNotifyAllUsers(targetEmail = null) {
   if (!usersCollection) return { attempted: 0 };
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const today = Date.parse(new Date(Date.now()+8*3600000).toISOString().slice(0,10)+'T00:00:00Z');
   const query = targetEmail ? { email: targetEmail } : {};
   const allUsers = await usersCollection.find(query).toArray();
 
@@ -217,8 +262,8 @@ async function checkAndNotifyAllUsers(targetEmail = null) {
         if (!targetDate || p.status === 'finished' || typeof targetDate !== 'string') return null;
         if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) return null;
         const [y, m, d] = targetDate.split('-').map(Number);
-        const expDate = new Date(y, m - 1, d);
-        expDate.setHours(0, 0, 0, 0);
+        const expDate = Date.UTC(y, m - 1, d);
+        if (new Date(expDate).toISOString().slice(0,10) !== targetDate) return null;
         const diffDays = Math.round((expDate - today) / 86400000);
         return diffDays <= 30 ? { ...p, diffDays } : null;
       })
@@ -241,10 +286,12 @@ cron.schedule('0 9 * * *', () => {
 }, { timezone: 'Asia/Taipei' });
 
 // 修正回呼叫 checkAndNotifyAllUsers(email)，才能正確撈出使用者的過期商品並寄信
-app.post('/api/test-notify', async (req, res) => {
-  const email = typeof (req.body && req.body.email) === 'string' ? req.body.email.trim().toLowerCase() : '';
-  if (!/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ success: false, message: 'Email 格式不正確' });
+app.post('/api/test-notify', requireAccount, async (req, res) => {
+  const email = req.account.email;
   try {
+    const now=new Date();
+    const gate=await usersCollection.updateOne({_id:req.account.owner._id,$or:[{lastTestNotifyAt:{$exists:false}},{lastTestNotifyAt:{$lt:new Date(now.getTime()-60000)}}]},{$set:{lastTestNotifyAt:now}});
+    if(!gate.matchedCount) return res.status(429).json({success:false,message:'請間隔一分鐘再測試寄信'});
     const result = await checkAndNotifyAllUsers(email);
     res.json({ success: true, message: result.attempted ? `已成功寄出 ${result.attempted} 封通知` : '目前沒有符合條件的商品' });
   } catch (error) {
@@ -257,6 +304,9 @@ app.get('/health', (req, res) => {
   res.status(200).json({
     status: 'ok',
     service: 'NOVERDUE API',
+    accountSyncVersion: 3,
+    databaseReady: !!usersCollection && !!sessionsCollection,
+    googleConfigured: googleClientIds.length > 0,
     timestamp: new Date().toISOString()
   });
 });
